@@ -1,28 +1,37 @@
 /**
  * The subset of Social0's public /v1 API that the Social0 CLI (`social0`) and
  * MCP server (`@social0/mcp`) use, so both work against a self-hosted instance
- * by setting SOCIAL0_API_URL. Shapes follow Social0's openapi.json.
+ * by setting SOCIAL0_API_URL. Shapes follow Social0's openapi.json and what
+ * those two clients read; keep them in step when either changes.
  */
 import { Hono, type Context } from "hono";
 import type { Env } from "../env";
 import { verifyApiKey } from "../lib/auth";
+import { disconnectAccount } from "../lib/accounts";
 import { checkUpload, putStream, signUploadKey, verifyUploadKey } from "../lib/media";
 import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
-import { deliveriesFor, getMediaRows, getPostRow, listAccountRows, mediaDTO, postDTOs, type PostRow } from "../lib/store";
+import { deliveriesFor, getMediaRows, getPostRow, getSetting, listAccountRows, mediaDTO, postDTOs, type PostRow } from "../lib/store";
 import { newId, sha256 } from "../lib/crypto";
-import type { CreatePost, PostDTO } from "../shared/api";
-import { cancelDelivery } from "../scheduler/delivery";
+import { PLATFORM_ORDER, getPlatform } from "../platforms";
+import type { CreatePost, DeliveryDTO, PostDTO } from "../shared/api";
+import { isValidTimeZone, parseScheduleTime } from "../shared/time";
 
 type C = Context<{ Bindings: Env }>;
 export const v1 = new Hono<{ Bindings: Env }>();
 
+const DAY_MS = 86_400_000;
 const apiError = (code: string, message: string, status = 400) => Response.json({ error: { code, message } }, { status });
+const notFound = (what: string) => apiError("not_found", `${what} not found.`, 404);
 const iso = (ms: number | null | undefined) => (ms ? new Date(ms).toISOString() : null);
 /** Social0 calls X "twitter_x" on /v1. */
 const toV1Platform = (p: string) => (p === "x" ? "twitter_x" : p);
-const fromV1Platform = (p: string) => (p === "twitter_x" || p === "twitter" ? "x" : p);
+const fromV1Platform = (p: string) => {
+  const k = p.trim().toLowerCase();
+  return k === "twitter_x" || k === "twitter" ? "x" : k === "bsky" ? "bluesky" : k;
+};
+const origin = (c: C) => new URL(c.req.url).origin;
 
-// Signed upload target from /media/presign: no API key (the MCP PUTs without one), the signature is the auth.
+// Signed upload target from /media/presign: no API key (the CLI and MCP PUT without one), the signature is the auth.
 v1.put("/media/upload/:token", async (c) => {
   const key = `media/${c.req.param("token")}`;
   if (!(await verifyUploadKey(c.env, key, c.req.query("e") ?? null, c.req.query("s") ?? null))) return apiError("forbidden", "Upload link expired.", 403);
@@ -30,7 +39,8 @@ v1.put("/media/upload/:token", async (c) => {
   const size = Number(c.req.header("content-length"));
   const bad = checkUpload(mime, size);
   if (bad) return apiError("invalid_media", bad, size > 0 ? 413 : 400);
-  await putStream(c.env, key, c.req.raw.body!, size, mime);
+  if (!c.req.raw.body) return apiError("invalid_media", "Empty upload.");
+  await putStream(c.env, key, c.req.raw.body, size, mime);
   return c.body(null, 200);
 });
 
@@ -40,35 +50,74 @@ v1.use("*", async (c, next) => {
   await next();
 });
 
-/** Replays the first response for a repeated Idempotency-Key, so a retried agent call never posts twice. */
+// ---------- idempotency ----------
+
+const PENDING = "pending";
+/** A claim whose request never finished (isolate died) stops blocking retries after this long. */
+const PENDING_TTL_MS = 5 * 60_000;
+
+/**
+ * Replays the first successful response for a repeated Idempotency-Key, so a retried
+ * agent call never posts twice. The key is claimed before the work runs, so two
+ * concurrent requests with one key cannot both publish: the second gets 409.
+ */
 async function idempotent(c: C, run: () => Promise<Response>): Promise<Response> {
-  const key = c.req.header("idempotency-key");
-  if (!key) return run();
-  const k = await sha256(`${c.req.method} ${new URL(c.req.url).pathname} ${key}`);
-  const hit = await c.env.DB.prepare("SELECT response FROM idempotency WHERE key = ? AND created_at > ?")
-    .bind(k, Date.now() - 86_400_000)
-    .first<{ response: string }>();
-  if (hit) {
-    const { status, body } = JSON.parse(hit.response);
+  const raw = c.req.header("idempotency-key");
+  if (!raw) return run();
+  if (raw.length > 255) return apiError("validation_error", "Idempotency-Key must be at most 255 characters.");
+  const db = c.env.DB;
+  const k = await sha256(`${c.req.method} ${new URL(c.req.url).pathname} ${raw}`);
+  const now = Date.now();
+  await db
+    .prepare("DELETE FROM idempotency WHERE key = ? AND (created_at < ? OR (response = ? AND created_at < ?))")
+    .bind(k, now - DAY_MS, PENDING, now - PENDING_TTL_MS)
+    .run();
+  const claim = await db.prepare("INSERT OR IGNORE INTO idempotency (key, response, created_at) VALUES (?, ?, ?)").bind(k, PENDING, now).run();
+  if (!claim.meta.changes) {
+    const hit = await db.prepare("SELECT response FROM idempotency WHERE key = ?").bind(k).first<{ response: string }>();
+    if (!hit || hit.response === PENDING)
+      return apiError("idempotency_conflict", "A request with this Idempotency-Key is still running. Retry in a few seconds.", 409);
+    const { status, body } = JSON.parse(hit.response) as { status: number; body: unknown };
     return Response.json(body, { status, headers: { "idempotent-replayed": "true" } });
   }
-  const res = await run();
-  if (res.ok) {
-    const body = await res.clone().json();
-    await c.env.DB.batch([
-      c.env.DB.prepare("DELETE FROM idempotency WHERE created_at < ?").bind(Date.now() - 86_400_000),
-      c.env.DB.prepare("INSERT OR REPLACE INTO idempotency (key, response, created_at) VALUES (?, ?, ?)").bind(
-        k,
-        JSON.stringify({ status: res.status, body }),
-        Date.now(),
-      ),
-    ]);
+
+  const release = () => db.prepare("DELETE FROM idempotency WHERE key = ? AND response = ?").bind(k, PENDING).run();
+  let res: Response;
+  try {
+    res = await run();
+  } catch (e) {
+    await release();
+    throw e;
   }
+  if (!res.ok) {
+    await release();
+    return res;
+  }
+  const body = await res.clone().json();
+  await db.batch([
+    db.prepare("DELETE FROM idempotency WHERE created_at < ?").bind(now - DAY_MS),
+    db.prepare("UPDATE idempotency SET response = ?, created_at = ? WHERE key = ?").bind(JSON.stringify({ status: res.status, body }), now, k),
+  ]);
   return res;
 }
 
-v1.get("/me", (c) =>
-  c.json({ id: "self-hosted", email: null, name: "Social0 for Cloudflare", plan: "self-hosted", self_hosted: true, instance_url: new URL(c.req.url).origin }),
+// ---------- account ----------
+
+const accountTimezone = async (env: Env) => (await getSetting(env, "timezone")) ?? "UTC";
+
+v1.get("/me", async (c) =>
+  c.json({
+    id: "self-hosted",
+    email: null,
+    name: "Social0 for Cloudflare",
+    image: null,
+    plan: "self-hosted",
+    timezone: await accountTimezone(c.env),
+    created_at: null,
+    api_key: null,
+    self_hosted: true,
+    instance_url: origin(c),
+  }),
 );
 
 v1.get("/workspaces", (c) => c.json({ data: [] }));
@@ -90,19 +139,20 @@ v1.get("/accounts", async (c) => {
 });
 
 v1.post("/accounts/connect", async (c) => {
-  const { platform } = await c.req.json<{ platform?: string }>().catch(() => ({ platform: "" }));
-  const p = fromV1Platform(platform ?? "");
-  const url = `${new URL(c.req.url).origin}/connections?platform=${encodeURIComponent(p)}`;
-  return c.json({ url, auth_url: url, message: `Open ${url} in your browser to connect ${platform}.` });
+  const { platform } = await c.req.json<{ platform?: unknown }>().catch(() => ({ platform: undefined }));
+  const p = getPlatform(fromV1Platform(String(platform ?? "")));
+  if (!p) return apiError("validation_error", `Unknown platform. Use one of: ${PLATFORM_ORDER.map(toV1Platform).join(", ")}.`);
+  // Connecting needs this instance's own developer app keys, so it happens in the dashboard drawer.
+  const url = `${origin(c)}/connections?platform=${p.id}`;
+  return c.json({
+    authorization_url: url,
+    url,
+    auth_url: url,
+    message: `Open ${url} in your browser to connect ${p.name}.`,
+  });
 });
 
-v1.delete("/accounts/:id", async (c) => {
-  const id = c.req.param("id");
-  const open = await c.env.DB.prepare("SELECT id FROM deliveries WHERE account_id = ? AND status IN ('pending','running')").bind(id).all<{ id: string }>();
-  for (const d of open.results) await cancelDelivery(c.env, d.id);
-  const r = await c.env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(id).run();
-  return r.meta.changes ? c.body(null, 204) : apiError("not_found", "Account not found.", 404);
-});
+v1.delete("/accounts/:id", async (c) => ((await disconnectAccount(c.env, c.req.param("id"))) ? c.body(null, 204) : notFound("Account")));
 
 // ---------- posts ----------
 
@@ -118,6 +168,12 @@ function summary(p: PostDTO) {
   };
 }
 
+function publicationStatus(p: PostDTO, d: DeliveryDTO): string {
+  if (d.status === "published" || d.status === "failed") return d.status;
+  if (p.status === "draft" || p.status === "scheduled") return p.status;
+  return "publishing";
+}
+
 function detail(p: PostDTO) {
   const failed = p.deliveries.filter((d) => d.error && d.status === "failed");
   return {
@@ -128,7 +184,7 @@ function detail(p: PostDTO) {
       publication_id: d.id,
       connected_account_id: d.accountId,
       platform: toV1Platform(d.platform),
-      status: d.status === "pending" || d.status === "running" ? (p.status === "scheduled" ? "scheduled" : "publishing") : d.status,
+      status: publicationStatus(p, d),
       platform_post_id: null as string | null,
       platform_post_url: d.url,
       published_at: d.status === "published" ? iso(p.publishedAt) : null,
@@ -137,116 +193,181 @@ function detail(p: PostDTO) {
   };
 }
 
+function stringArray(v: unknown, field: string): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw new InputError(`${field} must be an array of strings.`);
+  return v as string[];
+}
+
 /** `platforms` may hold account ids or platform names ("twitter_x" = every connected X account). */
-async function resolveAccounts(c: C, platforms: unknown): Promise<string[]> {
-  if (!Array.isArray(platforms)) return [];
+async function resolveAccounts(c: C, platforms: string[]): Promise<string[]> {
+  if (!platforms.length) return [];
   const rows = await listAccountRows(c.env);
   const out = new Set<string>();
-  for (const raw of platforms.map(String)) {
-    if (rows.some((r) => r.id === raw)) out.add(raw);
-    else {
-      const matches = rows.filter((r) => r.platform === fromV1Platform(raw.toLowerCase()));
-      if (!matches.length) throw new InputError(`No connected account for "${raw}".`);
-      matches.forEach((m) => out.add(m.id));
+  for (const raw of platforms) {
+    const byId = rows.find((r) => r.id === raw || r.id === raw.toLowerCase());
+    if (byId) {
+      out.add(byId.id);
+      continue;
     }
+    const matches = rows.filter((r) => r.platform === fromV1Platform(raw));
+    if (!matches.length) throw new InputError(`No connected account for "${raw}".`);
+    matches.forEach((m) => out.add(m.id));
   }
   return [...out];
 }
 
-type V1Body = { content?: string; platforms?: string[]; media?: string[]; platform_options?: Record<string, unknown>; metadata?: Record<string, unknown>; scheduledAt?: string; scheduled_at?: string };
+type V1Body = {
+  content?: unknown;
+  platforms?: unknown;
+  media?: unknown;
+  platform_options?: unknown;
+  scheduledAt?: unknown;
+  scheduled_at?: unknown;
+  timezone?: unknown;
+};
+
+async function readBody(c: C): Promise<V1Body> {
+  const b = await c.req.json<unknown>();
+  if (!b || typeof b !== "object" || Array.isArray(b)) throw new InputError("Body must be a JSON object.");
+  return b as V1Body;
+}
+
+function platformOptions(v: unknown): Record<string, unknown> {
+  if (v === undefined || v === null) return {};
+  if (typeof v !== "object" || Array.isArray(v)) throw new InputError("platform_options must be an object.");
+  const opts: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v)) opts[fromV1Platform(k)] = val;
+  return opts;
+}
 
 async function toCreate(c: C, b: V1Body, scheduledAt: number | null, draft: boolean): Promise<CreatePost> {
-  const opts: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(b.platform_options ?? {})) opts[fromV1Platform(k)] = v;
+  if (b.content !== undefined && typeof b.content !== "string") throw new InputError("content must be a string.");
   return {
-    text: String(b.content ?? ""),
-    mediaIds: Array.isArray(b.media) ? b.media.map(String) : [],
-    accountIds: await resolveAccounts(c, b.platforms),
-    options: opts,
+    text: (b.content as string | undefined) ?? "",
+    mediaIds: (stringArray(b.media, "media") ?? []).map((id) => id.toLowerCase()),
+    accountIds: await resolveAccounts(c, stringArray(b.platforms, "platforms") ?? []),
+    options: platformOptions(b.platform_options),
     scheduledAt,
     draft,
   };
 }
 
-function parseWhen(b: V1Body): number {
+/**
+ * Reads `scheduledAt` like Social0 does: an ISO time with `Z` or an offset is exact;
+ * a wall-clock time (no offset, or the CLI's `+default`) is read in `timezone`, or
+ * in the timezone set in Settings when that is absent or "default".
+ */
+async function parseWhen(c: C, b: V1Body): Promise<number> {
   const raw = b.scheduledAt ?? b.scheduled_at;
-  // shortcut: a time without an offset is read as UTC (the `timezone` field is ignored); agents send ISO with offsets.
-  const t = raw ? Date.parse(raw) : NaN;
-  if (!Number.isFinite(t)) throw new InputError("scheduledAt must be an ISO 8601 date-time.");
+  if (typeof raw !== "string" || !raw.trim()) throw new InputError("scheduledAt is required (ISO 8601 date-time).");
+  let zone = await accountTimezone(c.env);
+  if (typeof b.timezone === "string" && b.timezone && b.timezone !== "default") {
+    if (!isValidTimeZone(b.timezone)) throw new InputError(`Unknown timezone "${b.timezone}". Use an IANA name such as Europe/Berlin.`);
+    zone = b.timezone;
+  }
+  const t = parseScheduleTime(raw, zone);
+  if (!Number.isFinite(t)) throw new InputError(`scheduledAt "${raw}" is not a valid ISO 8601 date-time.`);
   return t;
 }
 
-const origin = (c: C) => new URL(c.req.url).origin;
 const one = async (c: C, id: string) => {
   const row = await getPostRow(c.env, id);
   return row ? (await postDTOs(c.env, [row], origin(c)))[0] : null;
 };
 
 v1.get("/posts", async (c) => {
-  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 100);
-  const page = Math.max(Number(c.req.query("page")) || 1, 1);
+  const limit = Math.min(Math.max(Math.trunc(Number(c.req.query("limit"))) || 20, 1), 100);
+  const page = Math.max(Math.trunc(Number(c.req.query("page"))) || 1, 1);
   const platform = c.req.query("platform");
-  let accountId = c.req.query("connected_account_id") ?? null;
-  if (!accountId && platform) {
-    const rows = (await listAccountRows(c.env)).filter((r) => r.platform === fromV1Platform(platform));
-    if (rows.length === 1) accountId = rows[0].id;
-  }
-  const { rows, total } = await listPosts(c.env, { status: c.req.query("status"), accountId, limit, offset: (page - 1) * limit });
-  const search = c.req.query("search")?.toLowerCase();
-  const filtered: PostRow[] = search ? rows.filter((r) => r.text.toLowerCase().includes(search)) : rows;
-  const data = (await postDTOs(c.env, filtered, origin(c))).map(summary);
+  const { rows, total } = await listPosts(c.env, {
+    status: c.req.query("status"),
+    accountId: c.req.query("connected_account_id") || null,
+    platform: platform ? fromV1Platform(platform) : null,
+    search: c.req.query("search")?.trim() || null,
+    limit,
+    offset: (page - 1) * limit,
+  });
+  const data = (await postDTOs(c.env, rows, origin(c))).map(summary);
   return c.json({ data, pagination: { page, limit, total, total_pages: Math.ceil(total / limit) } });
 });
 
 v1.post("/posts", (c) =>
   idempotent(c, async () => {
-    const b = await c.req.json<V1Body>();
-    const p = await createPost(c.env, await toCreate(c, b, null, true), origin(c));
+    const p = await createPost(c.env, await toCreate(c, await readBody(c), null, true), origin(c));
     return c.json(detail(p), 201);
   }),
 );
 
 v1.get("/posts/:id", async (c) => {
   const p = await one(c, c.req.param("id"));
-  return p ? c.json(detail(p)) : apiError("not_found", "Post not found.", 404);
+  return p ? c.json(detail(p)) : notFound("Post");
 });
 
 v1.patch("/posts/:id", async (c) => {
-  const b = await c.req.json<V1Body>();
+  const id = c.req.param("id");
+  if (!(await getPostRow(c.env, id))) return notFound("Post");
+  const b = await readBody(c);
   const patch: Partial<CreatePost> = {};
-  if (b.content !== undefined) patch.text = String(b.content);
-  if (b.media !== undefined) patch.mediaIds = b.media.map(String);
-  if (b.platforms !== undefined) patch.accountIds = await resolveAccounts(c, b.platforms);
-  if (b.platform_options !== undefined) patch.options = (await toCreate(c, { platform_options: b.platform_options }, null, true)).options;
-  return c.json(detail(await updatePost(c.env, c.req.param("id"), patch, origin(c))));
+  if (b.content !== undefined) {
+    if (typeof b.content !== "string") throw new InputError("content must be a string.");
+    patch.text = b.content;
+  }
+  const media = stringArray(b.media, "media");
+  if (media) patch.mediaIds = media.map((m) => m.toLowerCase());
+  const platforms = stringArray(b.platforms, "platforms");
+  if (platforms) patch.accountIds = await resolveAccounts(c, platforms);
+  if (b.platform_options !== undefined) patch.options = platformOptions(b.platform_options);
+  return c.json(detail(await updatePost(c.env, id, patch, origin(c))));
 });
 
-v1.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : apiError("not_found", "Post not found.", 404)));
+v1.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : notFound("Post")));
 
+/** Events in the shape `social0 post events` prints: phase, platform, message per step. */
 v1.get("/posts/:id/events", async (c) => {
-  const r = await c.env.DB.prepare("SELECT type, message, created_at FROM events WHERE post_id = ? ORDER BY id").bind(c.req.param("id")).all<{
-    type: string;
-    message: string | null;
-    created_at: number;
-  }>();
-  return c.json({ data: r.results.map((e) => ({ type: e.type, message: e.message, created_at: iso(e.created_at) })) });
+  const id = c.req.param("id");
+  if (!(await getPostRow(c.env, id))) return notFound("Post");
+  const r = await c.env.DB.prepare(
+    "SELECT e.id, e.type, e.message, e.created_at, d.platform FROM events e LEFT JOIN deliveries d ON d.id = e.delivery_id WHERE e.post_id = ? ORDER BY e.id",
+  )
+    .bind(id)
+    .all<{ id: number; type: string; message: string | null; created_at: number; platform: string | null }>();
+  return c.json({
+    postId: id,
+    events: r.results.map((e) => ({
+      id: String(e.id),
+      phase: e.type,
+      platform: e.platform ? toV1Platform(e.platform) : null,
+      message: e.message,
+      created_at: iso(e.created_at),
+    })),
+  });
 });
 
-const publishResult = (c: C, p: PostDTO) => ({
-  post_id: p.id,
-  tracking_id: p.id,
-  status: p.status === "scheduled" ? "scheduled" : "queued",
-  stream_url: `${origin(c)}/v1/jobs/${p.id}`,
-});
+function accepted(c: C, p: PostDTO) {
+  const jobUrl = `${origin(c)}/v1/jobs/${p.id}`;
+  return c.json({ post_id: p.id, tracking_id: p.id, status: p.status === "scheduled" ? "scheduled" : "queued", stream_url: jobUrl }, 202, {
+    location: `/v1/jobs/${p.id}`,
+  });
+}
+
+const alreadyPublishing = () => apiError("conflict", "This post is publishing right now. Check it with GET /v1/jobs/{id}.", 409);
 
 v1.post("/posts/:id/publish", (c) =>
-  idempotent(c, async () => c.json(publishResult(c, await publishExisting(c.env, c.req.param("id"), {}, origin(c))), 202)),
+  idempotent(c, async () => {
+    const post = await getPostRow(c.env, c.req.param("id"));
+    if (!post) return notFound("Post");
+    if (post.status === "publishing") return alreadyPublishing();
+    return accepted(c, await publishExisting(c.env, post.id, {}, origin(c)));
+  }),
 );
 
 v1.post("/posts/:id/schedule", async (c) => {
-  const at = parseWhen(await c.req.json<V1Body>());
   const post = await getPostRow(c.env, c.req.param("id"));
-  if (!post) return apiError("not_found", "Post not found.", 404);
+  if (!post) return notFound("Post");
+  if (post.status === "publishing") return alreadyPublishing();
+  if (post.status === "published") return apiError("validation_error", "This post is already published. Use post-again to publish it again.");
+  const at = await parseWhen(c, await readBody(c));
   const p =
     post.status === "scheduled"
       ? await updatePost(c.env, post.id, { scheduledAt: at, draft: false }, origin(c))
@@ -255,40 +376,64 @@ v1.post("/posts/:id/schedule", async (c) => {
 });
 
 v1.post("/posts/publish", (c) =>
-  idempotent(c, async () => {
-    const p = await createPost(c.env, await toCreate(c, await c.req.json<V1Body>(), null, false), origin(c));
-    return c.json(publishResult(c, p), 202);
-  }),
+  idempotent(c, async () => accepted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, false), origin(c)))),
 );
 
 v1.post("/posts/schedule", (c) =>
   idempotent(c, async () => {
-    const b = await c.req.json<V1Body>();
-    const p = await createPost(c.env, await toCreate(c, b, parseWhen(b), false), origin(c));
+    const b = await readBody(c);
+    const at = await parseWhen(c, b);
+    const p = await createPost(c.env, await toCreate(c, b, at, false), origin(c));
     return c.json({ post_id: p.id, scheduled_at: iso(p.scheduledAt), status: "scheduled" }, 201);
   }),
 );
 
+/** Same shape as Social0: ids deleted, and the ones that could not be with why. */
 v1.post("/posts/bulk-delete", async (c) => {
-  const { ids } = await c.req.json<{ ids?: string[] }>();
-  let deleted = 0;
-  for (const id of (ids ?? []).slice(0, 100)) if (await deletePost(c.env, String(id))) deleted++;
-  return c.json({ deleted });
+  const b = await readBody(c);
+  const ids = stringArray((b as { ids?: unknown }).ids, "ids") ?? [];
+  if (!ids.length) throw new InputError("ids must list at least one post id.");
+  if (ids.length > 100) throw new InputError("Delete at most 100 posts per call.");
+  const deleted: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  for (const id of new Set(ids)) {
+    if (await deletePost(c.env, id)) deleted.push(id);
+    else failed.push({ id, error: "Post not found." });
+  }
+  return c.json({ deleted, failed });
 });
 
-async function copyOf(c: C, id: string, publish: boolean) {
-  const src = await getPostRow(c.env, id);
-  if (!src) throw new InputError("Post not found.");
-  const dels = await deliveriesFor(c.env, [id]);
+/** A new post with the same content and the accounts that are still connected. */
+async function copyOf(c: C, src: PostRow, publish: boolean) {
+  const connected = new Set((await listAccountRows(c.env)).map((r) => r.id));
+  const dels = await deliveriesFor(c.env, [src.id]);
   return createPost(
     c.env,
-    { text: src.text, mediaIds: JSON.parse(src.media_ids), accountIds: [...new Set(dels.map((d) => d.account_id))], options: JSON.parse(src.options), scheduledAt: null, draft: !publish },
+    {
+      text: src.text,
+      mediaIds: JSON.parse(src.media_ids),
+      accountIds: [...new Set(dels.map((d) => d.account_id))].filter((id) => connected.has(id)),
+      options: JSON.parse(src.options),
+      scheduledAt: null,
+      draft: !publish,
+    },
     origin(c),
   );
 }
 
-v1.post("/posts/:id/duplicate", (c) => idempotent(c, async () => c.json(detail(await copyOf(c, c.req.param("id"), false)), 201)));
-v1.post("/posts/:id/post-again", (c) => idempotent(c, async () => c.json(publishResult(c, await copyOf(c, c.req.param("id"), true)), 202)));
+v1.post("/posts/:id/duplicate", (c) =>
+  idempotent(c, async () => {
+    const src = await getPostRow(c.env, c.req.param("id"));
+    return src ? c.json(detail(await copyOf(c, src, false)), 201) : notFound("Post");
+  }),
+);
+
+v1.post("/posts/:id/post-again", (c) =>
+  idempotent(c, async () => {
+    const src = await getPostRow(c.env, c.req.param("id"));
+    return src ? accepted(c, await copyOf(c, src, true)) : notFound("Post");
+  }),
+);
 
 const notHere = () => apiError("not_available", "Auto-plug and auto-repost are hosted Social0 features (social0.app).", 501);
 for (const path of ["/posts/:id/auto-plug", "/posts/:id/auto-repost"]) {
@@ -296,38 +441,61 @@ for (const path of ["/posts/:id/auto-plug", "/posts/:id/auto-repost"]) {
   v1.delete(path, notHere);
 }
 
+// ---------- jobs ----------
+
+/** Delivery status -> the job phases the CLI and MCP render (platform_success / platform_failed). */
+const PHASE: Record<DeliveryDTO["status"], string> = {
+  pending: "queued",
+  running: "platform_publishing",
+  published: "platform_success",
+  failed: "platform_failed",
+};
+const JOB_STATUS: Record<PostDTO["status"], string> = {
+  draft: "queued",
+  scheduled: "queued",
+  publishing: "processing",
+  published: "completed",
+  partial: "partial",
+  failed: "failed",
+};
+
 v1.get("/jobs/:id", async (c) => {
   const p = await one(c, c.req.param("id"));
-  if (!p) return apiError("not_found", "Job not found.", 404);
-  const done = p.deliveries.filter((d) => d.status === "published").length;
+  if (!p) return notFound("Job");
   const failed = p.deliveries.filter((d) => d.status === "failed");
-  const status = { draft: "queued", scheduled: "queued", publishing: "processing", published: "completed", partial: "partial", failed: "failed" }[p.status];
+  const status = JOB_STATUS[p.status];
+  const done = status === "completed" || status === "failed" || status === "partial";
   return c.json({
     tracking_id: p.id,
     post_id: p.id,
     status,
     total: p.deliveries.length,
-    completed: done,
+    completed: p.deliveries.filter((d) => d.status === "published").length,
     failed: failed.length,
     platform_statuses: p.deliveries.map((d) => ({
       platform: toV1Platform(d.platform),
       connected_account_id: d.accountId,
-      phase: d.status,
+      phase: PHASE[d.status],
       message: d.url,
       error: d.error,
     })),
     errors: failed.map((d) => ({ platform: toV1Platform(d.platform), connected_account_id: d.accountId, message: d.error ?? "Failed" })),
-    failure_reason: failed.map((d) => d.error).join("; ") || null,
+    failure_reason: failed.map((d) => `${toV1Platform(d.platform)}: ${d.error ?? "Failed"}`).join("; ") || null,
     created_at: iso(p.createdAt),
-    completed_at: status === "completed" || status === "failed" || status === "partial" ? iso(p.publishedAt ?? Date.now()) : null,
+    completed_at: done ? iso(p.publishedAt ?? Date.now()) : null,
   });
 });
 
 // ---------- media ----------
 
+/** Keys handed out by /media/presign; confirm accepts nothing else. */
+const PRESIGNED_KEY = /^media\/[A-Za-z0-9]{20}$/;
+
 v1.post("/media/presign", async (c) => {
-  const b = await c.req.json<{ filename?: string; content_type?: string; size_bytes?: number }>();
-  const bad = checkUpload(String(b.content_type ?? ""), Number(b.size_bytes));
+  const b = (await readBody(c)) as { content_type?: unknown; size_bytes?: unknown };
+  const size = Number(b.size_bytes);
+  if (!Number.isFinite(size) || size <= 0) throw new InputError("size_bytes must be the file size in bytes.");
+  const bad = checkUpload(String(b.content_type ?? ""), size);
   if (bad) return apiError("invalid_media", bad, 400);
   const token = newId();
   const key = `media/${token}`;
@@ -335,23 +503,32 @@ v1.post("/media/presign", async (c) => {
 });
 
 v1.post("/media/confirm", async (c) => {
-  const b = await c.req.json<{ key?: string; original_filename?: string; content_type?: string; size_bytes?: number }>();
+  const b = (await readBody(c)) as { key?: unknown; original_filename?: unknown };
   const key = String(b.key ?? "");
-  if (!key.startsWith("media/")) return apiError("invalid_media", "Unknown upload key.");
-  const head = await c.env.MEDIA.head(key);
-  if (!head) return apiError("invalid_media", "Upload not found. PUT the file to upload_url first.");
-  const id = crypto.randomUUID();
-  await c.env.DB.prepare("INSERT INTO media (id, r2_key, filename, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(id, key, String(b.original_filename ?? "upload").slice(0, 200), head.httpMetadata?.contentType ?? String(b.content_type), head.size, Date.now())
-    .run();
+  if (!PRESIGNED_KEY.test(key)) return apiError("invalid_media", "Unknown upload key. Use the key from /media/presign.");
+  // Confirming twice (a retried call) returns the same media instead of a duplicate row.
+  const existing = await c.env.DB.prepare("SELECT id FROM media WHERE r2_key = ?").bind(key).first<{ id: string }>();
+  let id = existing?.id;
+  if (!id) {
+    const head = await c.env.MEDIA.head(key);
+    if (!head) return apiError("invalid_media", "Upload not found. PUT the file to upload_url first.");
+    const mime = head.httpMetadata?.contentType ?? "";
+    const bad = checkUpload(mime, head.size);
+    if (bad) return apiError("invalid_media", bad);
+    id = crypto.randomUUID();
+    const filename = (typeof b.original_filename === "string" && b.original_filename.trim()) || "upload";
+    await c.env.DB.prepare("INSERT INTO media (id, r2_key, filename, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(id, key, filename.slice(0, 200), mime, head.size, Date.now())
+      .run();
+  }
   const [row] = await getMediaRows(c.env, [id]);
   const dto = await mediaDTO(c.env, row, origin(c));
-  return c.json({ id, url: dto.url }, 201);
+  return c.json({ id, url: dto.url }, existing ? 200 : 201);
 });
 
 v1.get("/media/:id", async (c) => {
-  const [row] = await getMediaRows(c.env, [c.req.param("id")]);
-  if (!row) return apiError("not_found", "Media not found.", 404);
+  const [row] = await getMediaRows(c.env, [c.req.param("id").toLowerCase()]);
+  if (!row) return notFound("Media");
   const dto = await mediaDTO(c.env, row, origin(c));
   return c.json({ id: dto.id, filename: dto.filename, content_type: dto.mime, size_bytes: dto.size, url: dto.url });
 });

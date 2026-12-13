@@ -142,7 +142,16 @@ export async function publishExisting(env: Env, id: string, opts: { onlyFailed?:
 
 export async function listPosts(
   env: Env,
-  q: { status?: string | null; from?: number; to?: number; limit?: number; offset?: number; accountId?: string | null },
+  q: {
+    status?: string | null;
+    from?: number;
+    to?: number;
+    limit?: number;
+    offset?: number;
+    accountId?: string | null;
+    platform?: string | null;
+    search?: string | null;
+  },
 ): Promise<{ rows: PostRow[]; total: number }> {
   const where: string[] = [];
   const args: unknown[] = [];
@@ -154,6 +163,8 @@ export async function listPosts(
   if (q.from) where.push("COALESCE(scheduled_at, created_at) >= ?"), args.push(q.from);
   if (q.to) where.push("COALESCE(scheduled_at, created_at) < ?"), args.push(q.to);
   if (q.accountId) where.push("id IN (SELECT post_id FROM deliveries WHERE account_id = ?)"), args.push(q.accountId);
+  if (q.platform) where.push("id IN (SELECT post_id FROM deliveries WHERE platform = ?)"), args.push(q.platform);
+  if (q.search) where.push("text LIKE ? ESCAPE '\\'"), args.push(`%${q.search.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
   const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const order = q.status === "scheduled" ? "scheduled_at ASC" : "COALESCE(published_at, scheduled_at, created_at) DESC";
   const [rows, count] = await env.DB.batch([
