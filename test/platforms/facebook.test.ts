@@ -1,0 +1,73 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { facebook, facebookPostId } from "../../src/platforms/facebook";
+import type { MediaRef } from "../../src/platforms/types";
+
+const media = (mime: string, n = 1): MediaRef => ({ id: `m${n}`, mime, size: 1, filename: "f", url: `https://x/${n}`, open: async () => new ReadableStream() });
+const ctx = { account: { platformUserId: "P1", tokens: { accessToken: "ptok" } } } as any;
+afterEach(() => vi.unstubAllGlobals());
+
+describe("facebookPostId", () => {
+  it("prefers post_id and prefixes the page id", () => {
+    expect(facebookPostId("P", { post_id: "P_5" })).toBe("P_5");
+    expect(facebookPostId("P", { id: "5" })).toBe("P_5");
+    expect(facebookPostId("P", {})).toBeNull();
+  });
+});
+
+describe("facebook publish", () => {
+  it("posts text to /feed", async () => {
+    const f = vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("permalink_url") ? { permalink_url: "https://www.facebook.com/P1/posts/1" } : { id: "P1_1" })));
+    vi.stubGlobal("fetch", f);
+    const r = await facebook.publish(ctx, { text: "hello", media: [], options: {}, state: {} });
+    expect(r).toEqual({ kind: "done", platformPostId: "P1_1", url: "https://www.facebook.com/P1/posts/1" });
+    expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v21.0/P1/feed");
+  });
+  it("multi photo: unpublished photos then attached_media", async () => {
+    let n = 0;
+    const f = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/photos")) return new Response(JSON.stringify({ id: `ph${++n}` }));
+      if (url.endsWith("/feed")) return new Response(JSON.stringify({ id: "P1_9" }));
+      return new Response("{}");
+    });
+    vi.stubGlobal("fetch", f);
+    const r = await facebook.publish(ctx, { text: "pics", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "done", platformPostId: "P1_9" });
+    const feedBody = JSON.parse((f.mock.calls.find((c) => (c[0] as string).endsWith("/feed"))![1] as RequestInit).body as string);
+    expect(feedBody.attached_media).toEqual([{ media_fbid: "ph1" }, { media_fbid: "ph2" }]);
+  });
+  it("aborts when a photo is rejected", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "bad", code: 100 } }), { status: 400 })));
+    const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error" });
+  });
+  it("sends videos via file_url on graph-video", async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ id: "99" })));
+    vi.stubGlobal("fetch", f);
+    const r = await facebook.publish(ctx, { text: "v", media: [media("video/mp4")], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "done", platformPostId: "P1_99", url: "https://www.facebook.com/P1/videos/99/" });
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain("graph-video.facebook.com");
+    expect(String(init.body)).toContain("file_url=");
+  });
+  it("maps permission errors to reconnect", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "must be granted pages_manage_posts", code: 200 } }), { status: 403 })));
+    expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", reconnect: true });
+  });
+});
+
+describe("facebook connect", () => {
+  it("returns one account per page", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/me/accounts")) return new Response(JSON.stringify({ data: [{ id: "1", name: "A", access_token: "t1" }, { id: "2", name: "B", access_token: "t2", picture: { data: { url: "u" } } }] }));
+      return new Response(JSON.stringify({ access_token: "user" }));
+    }));
+    const accts = await (facebook.connect as any).exchange({ app: { appId: "a", appSecret: "s" }, redirectUri: "r", code: "c", codeVerifier: "v", params: new URLSearchParams() });
+    expect(accts.map((a: any) => [a.platformUserId, a.tokens.accessToken])).toEqual([["1", "t1"], ["2", "t2"]]);
+    expect(accts[1].avatarUrl).toBe("u");
+  });
+  it("uses versioned dialog URL and the matching scopes", () => {
+    const url = (facebook.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
+    expect(url).toContain("facebook.com/v21.0/dialog/oauth");
+    expect(decodeURIComponent(url)).toContain("pages_show_list,pages_manage_posts,pages_read_engagement");
+  });
+});

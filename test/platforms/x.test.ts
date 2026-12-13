@@ -1,0 +1,114 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP } from "../../src/platforms/x";
+import type { MediaRef, PlatformCtx } from "../../src/platforms/types";
+
+const ctx = (): PlatformCtx => ({
+  env: {} as never,
+  app: { clientId: "id", clientSecret: "sec" },
+  account: { id: "a", platform: "x", platformUserId: "1", username: "bob", displayName: null, avatarUrl: null, meta: {}, tokens: { accessToken: "tok" } },
+  saveTokens: async () => {},
+});
+const media = (mime: string, size: number): MediaRef => ({
+  id: "m", mime, size, filename: "f", url: "u", open: async () => new Blob([new Uint8Array(1)]).stream() as ReadableStream<Uint8Array>,
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("chunk planning", () => {
+  it("covers the file exactly with a short last chunk", () => {
+    const total = CHUNK_BYTES * 2 + 10;
+    expect(segmentCount(total)).toBe(3);
+    const b = planAppendBatch(total, 0);
+    expect(b.map((p) => p.length)).toEqual([CHUNK_BYTES, CHUNK_BYTES, 10]);
+    expect(b[2].offset).toBe(CHUNK_BYTES * 2);
+  });
+  it("splits big files across steps", () => {
+    const total = CHUNK_BYTES * 70;
+    expect(planAppendBatch(total, 0)).toHaveLength(APPENDS_PER_STEP);
+    expect(planAppendBatch(total, 60).map((p) => p.segment)).toEqual(Array.from({ length: 10 }, (_, i) => 60 + i));
+    expect(planAppendBatch(total, 70)).toEqual([]);
+  });
+});
+
+describe("error mapping", () => {
+  it("401 is reconnect", () => expect(mapXError(401, {}, "x")).toMatchObject({ reconnect: true, retryable: false }));
+  it("429 is retryable", () => expect(mapXError(429, {}, "x")).toMatchObject({ retryable: true, reconnect: false }));
+  it("402 and credit errors give the credits message", () => {
+    expect(mapXError(402, { title: "CreditsDepleted" }, "x").message).toMatch(/X API credits/);
+    expect(mapXError(403, { detail: "no credits left" }, "x").message).toMatch(/X API credits/);
+  });
+  it("parses problem+json", () => expect(parseXError({ title: "Forbidden", detail: "dup" }, 403)).toBe("Forbidden - dup"));
+});
+
+describe("publish", () => {
+  it("posts text", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ data: { id: "99" } }, { status: 201 }));
+    expect(await x.publish(ctx(), { text: "hi", media: [], options: {}, state: {} })).toEqual({ kind: "done", platformPostId: "99", url: "https://x.com/bob/status/99" });
+  });
+
+  it("maps a 401 to reconnect", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ title: "Unauthorized" }, { status: 401 }));
+    expect(await x.publish(ctx(), { text: "hi", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", reconnect: true });
+  });
+
+  it("uploads an image then posts with media_ids", async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/media/upload")) return Response.json({ data: { id: "m1" } });
+      bodies.push(init?.body as string);
+      return Response.json({ data: { id: "7" } });
+    });
+    await x.publish(ctx(), { text: "pic", media: [media("image/png", 10)], options: {}, state: {} });
+    expect(JSON.parse(bodies[0]).media).toEqual({ media_ids: ["m1"] });
+  });
+
+  it("video: init + first append batch, then wait for the next batch", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      urls.push(url);
+      return Response.json({ data: { id: "v1" } });
+    });
+    const r = await x.publish(ctx(), { text: "vid", media: [media("video/mp4", CHUNK_BYTES * 40)], options: {}, state: {} });
+    expect(urls.length).toBe(1 + APPENDS_PER_STEP);
+    expect(r).toMatchObject({ kind: "wait", state: { up: { mediaId: "v1", seg: APPENDS_PER_STEP, phase: "append" } } });
+  });
+
+  it("video: last batch finalizes and waits on processing", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.endsWith("/finalize") ? Response.json({ data: { id: "v1", processing_info: { state: "pending", check_after_secs: 2 } } }) : Response.json({}),
+    );
+    const r = await x.publish(ctx(), { text: "vid", media: [media("video/mp4", CHUNK_BYTES * 2)], options: {}, state: { up: { mediaId: "v1", seg: 0, phase: "append", polls: 0 } } });
+    expect(r).toMatchObject({ kind: "wait", afterMs: 2000, state: { up: { phase: "status", polls: 1 } } });
+  });
+
+  it("video: succeeded status posts the tweet", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.includes("command=STATUS") ? Response.json({ data: { processing_info: { state: "succeeded" } } }) : Response.json({ data: { id: "55" } }),
+    );
+    const r = await x.publish(ctx(), { text: "vid", media: [media("video/mp4", 100)], options: {}, state: { up: { mediaId: "v1", seg: 1, phase: "status", polls: 1 } } });
+    expect(r).toMatchObject({ kind: "done", platformPostId: "55" });
+  });
+
+  it("rejects mixed media", async () => {
+    const r = await x.publish(ctx(), { text: "", media: [media("video/mp4", 1), media("image/png", 1)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+  });
+});
+
+describe("oauth", () => {
+  it("builds the authorize url with pkce and all scopes", () => {
+    if (x.connect.kind !== "oauth") throw new Error();
+    const u = new URL(x.connect.authorizeUrl({ app: { clientId: "id", clientSecret: "s" }, redirectUri: "https://h/cb", state: "st", codeChallenge: "cc" }));
+    expect(u.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(u.searchParams.get("scope")).toBe("tweet.read tweet.write users.read offline.access media.write");
+  });
+  it("refresh keeps the rotated refresh token and sends basic auth", async () => {
+    let auth = "";
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      auth = (init.headers as Record<string, string>).authorization;
+      return Response.json({ access_token: "new", refresh_token: "r2", expires_in: 7200 });
+    });
+    const t = await x.refresh!({ app: { clientId: "id", clientSecret: "sec" }, tokens: { accessToken: "old", refreshToken: "r1" }, account: ctx().account });
+    expect(auth).toBe(`Basic ${btoa("id:sec")}`);
+    expect(t).toMatchObject({ accessToken: "new", refreshToken: "r2" });
+  });
+});

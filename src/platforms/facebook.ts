@@ -1,0 +1,98 @@
+import type { Platform, ConnectedAccount, StepResult } from "./types";
+import { failFrom, graph, mapMetaError } from "./meta-common";
+
+const V = "v21.0";
+const BASE = `https://graph.facebook.com/${V}`;
+const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
+
+/** `<pageId>_<postId>` the way Graph addresses a post. */
+export function facebookPostId(pageId: string, data: { post_id?: string; id?: string }): string | null {
+  const raw = data.post_id ?? data.id;
+  if (!raw) return null;
+  return raw.includes("_") ? raw : `${pageId}_${raw}`;
+}
+
+export const facebook: Platform = {
+  id: "facebook",
+  name: "Facebook Pages",
+  appFields: [
+    { key: "appId", label: "App ID" },
+    { key: "appSecret", label: "App Secret", secret: true },
+  ],
+  connect: {
+    kind: "oauth",
+    authorizeUrl: ({ app, redirectUri, state }) => {
+      const u = new URL(`https://www.facebook.com/${V}/dialog/oauth`);
+      u.search = new URLSearchParams({ client_id: app.appId, redirect_uri: redirectUri, scope: SCOPES, response_type: "code", state }).toString();
+      return u.toString();
+    },
+    async exchange({ app, redirectUri, code }): Promise<ConnectedAccount[]> {
+      const q = (o: Record<string, string>) => new URLSearchParams(o).toString();
+      const short = await graph(`${BASE}/oauth/access_token?${q({ client_id: app.appId, client_secret: app.appSecret, redirect_uri: redirectUri, code })}`);
+      if (!short.ok || !short.data.access_token) throw new Error(mapMetaError(short.status, short.data, "Facebook token exchange failed").message);
+      const long = await graph(
+        `${BASE}/oauth/access_token?${q({ grant_type: "fb_exchange_token", client_id: app.appId, client_secret: app.appSecret, fb_exchange_token: short.data.access_token })}`,
+      );
+      const userToken: string = long.ok && long.data.access_token ? long.data.access_token : short.data.access_token;
+      const pages = await graph(`${BASE}/me/accounts?fields=id,name,access_token,picture.type(large){url}&limit=100`, { token: userToken });
+      if (!pages.ok) throw new Error(mapMetaError(pages.status, pages.data, "Could not list your Facebook Pages").message);
+      const list: any[] = (pages.data.data ?? []).filter((p: any) => p?.id && p?.access_token);
+      if (list.length === 0) throw new Error("No Facebook Pages found. Make sure you are an admin of a Page and granted access to it.");
+      // Page tokens derived from a long-lived user token do not expire.
+      return list.map((p) => ({
+        platformUserId: String(p.id),
+        username: null,
+        displayName: p.name ?? null,
+        avatarUrl: p.picture?.data?.url ?? null,
+        tokens: { accessToken: p.access_token, expiresAt: null },
+        meta: { pageId: String(p.id) },
+      }));
+    },
+  },
+  async publish(ctx, input): Promise<StepResult> {
+    const pageId = ctx.account.platformUserId;
+    const token = ctx.account.tokens.accessToken;
+    const message = input.text.trim();
+    const images = input.media.filter((m) => m.mime.startsWith("image/")).slice(0, 10);
+    const video = input.media.find((m) => m.mime.startsWith("video/"));
+    if (!message && input.media.length === 0) return { kind: "error", message: "Post content is empty", retryable: false };
+
+    try {
+      let res;
+      if (images.length > 1) {
+        const attached: { media_fbid: string }[] = [];
+        for (const img of images) {
+          const r = await graph(`${BASE}/${pageId}/photos`, { token, bearer: true, body: { url: img.url, published: false } });
+          if (!r.ok || !r.data.id) return failFrom(r.status, r.data, "Facebook rejected a photo. Nothing was posted.");
+          attached.push({ media_fbid: r.data.id });
+        }
+        res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, attached_media: attached } });
+      } else if (images.length === 1) {
+        res = await graph(`${BASE}/${pageId}/photos`, { token, bearer: true, body: { url: images[0].url, caption: message } });
+      } else if (video) {
+        res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
+      } else {
+        const link = typeof input.options.facebook === "object" && input.options.facebook ? (input.options.facebook as { link?: string }).link : undefined;
+        res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link: link || undefined } });
+      }
+      if (!res.ok) return failFrom(res.status, res.data);
+      const postId = facebookPostId(pageId, res.data);
+      if (!postId) return { kind: "error", message: "Facebook returned no post id", retryable: false };
+
+      const fallback = video && images.length === 0 ? `https://www.facebook.com/${pageId}/videos/${postId.split("_").pop()}/` : `https://www.facebook.com/${postId}`;
+      // Video ids are not post ids, so the permalink lookup only applies to feed/photo posts.
+      let url: string | null = fallback;
+      if (!(video && images.length === 0)) {
+        const p = await graph(`${BASE}/${encodeURIComponent(postId)}?fields=permalink_url`, { token, bearer: true }).catch(() => null);
+        const link = typeof p?.data?.permalink_url === "string" ? p.data.permalink_url : "";
+        if (/^https:\/\//i.test(link)) url = link;
+        else if (link.startsWith("/")) url = `https://www.facebook.com${link}`;
+      }
+      return { kind: "done", platformPostId: postId, url };
+    } catch (e) {
+      // A request may have reached Facebook: do not auto-retry and risk a duplicate post.
+      return { kind: "error", message: e instanceof Error ? e.message : String(e), retryable: false };
+    }
+  },
+  limits: { maxChars: 63206, maxImages: 10, allowsVideo: true, textOnly: true },
+};

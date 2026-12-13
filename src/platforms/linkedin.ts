@@ -1,0 +1,284 @@
+import {
+  PlatformError,
+  type ConnectedAccount,
+  type MediaRef,
+  type Platform,
+  type PlatformCtx,
+  type PublishInput,
+  type StepResult,
+} from "./types";
+
+const API = "https://api.linkedin.com";
+const VERSION = "202611";
+const MAX_CHARS = 3000;
+const MAX_IMAGES = 9;
+/** INIT + this many part PUTs + finalize stays well under the ~45 fetch budget of one step. */
+export const PARTS_PER_STEP = 30;
+const MAX_POLLS = 120;
+
+type Json = Record<string, any>;
+type Part = { u: string; f: number; l: number };
+type VideoState = { urn: string; token: string; parts: Part[]; etags: string[]; phase: "upload" | "poll"; polls: number };
+
+// ---------- pure helpers ----------
+
+/** Characters LinkedIn's "little text" commentary treats as markup; unescaped they truncate the post. */
+export function escapeCommentary(text: string): string {
+  return text.replace(/[\\|{}@[\]()<>#*_~]/g, "\\$&");
+}
+
+export function mapLinkedInError(status: number, data: Json, what: string): PlatformError {
+  const code = typeof data.code === "string" ? data.code : "";
+  const detail = [data.message, code && `[${code}]`, data.serviceErrorCode != null && `(code ${data.serviceErrorCode})`]
+    .filter(Boolean)
+    .join(" ") || `HTTP ${status}`;
+  if (status === 401 || /EXPIRED_ACCESS_TOKEN|REVOKED_ACCESS_TOKEN|INVALID_ACCESS_TOKEN/.test(`${code} ${data.message ?? ""}`)) {
+    return new PlatformError("LinkedIn rejected the access token (they last about 60 days). Reconnect the account.", false, true);
+  }
+  if (status === 429 || status >= 500) return new PlatformError(`${what}: ${detail}`, true);
+  if (status === 403) return new PlatformError(`${what}: ${detail}. Check that your LinkedIn app has the "Share on LinkedIn" product and the w_member_social scope.`);
+  return new PlatformError(`${what}: ${detail}`);
+}
+
+/** The next batch of video parts to PUT, starting at part index `from`. */
+export function planParts(parts: Part[], from: number, max = PARTS_PER_STEP): Part[] {
+  return parts.slice(from, from + max);
+}
+
+// ---------- http ----------
+
+const headers = (token: string, json = true): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+  "linkedin-version": VERSION,
+  "x-restli-protocol-version": "2.0.0",
+  ...(json ? { "content-type": "application/json" } : {}),
+});
+
+async function li(url: string, init: RequestInit, what: string): Promise<{ res: Response; data: Json }> {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  let data: Json = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { message: text.slice(0, 200) };
+  }
+  if (!res.ok) throw mapLinkedInError(res.status, data, what);
+  return { res, data };
+}
+
+async function put(url: string, body: ReadableStream<Uint8Array>, size: number, mime: string, what: string): Promise<Response> {
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: { "content-type": mime, "content-length": String(size) },
+    body,
+    duplex: "half",
+  } as RequestInit);
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    throw mapLinkedInError(res.status, { message: t.slice(0, 200) || res.statusText }, what);
+  }
+  return res;
+}
+
+// ---------- media ----------
+
+async function uploadImage(token: string, owner: string, m: MediaRef): Promise<string> {
+  const { data } = await li(
+    `${API}/rest/images?action=initializeUpload`,
+    { method: "POST", headers: headers(token), body: JSON.stringify({ initializeUploadRequest: { owner } }) },
+    "LinkedIn image upload",
+  );
+  const { uploadUrl, image } = data.value ?? {};
+  if (!uploadUrl || !image) throw new PlatformError("LinkedIn did not return an image upload URL.", true);
+  await put(uploadUrl, await m.open(), m.size, m.mime, "LinkedIn image upload");
+  return image;
+}
+
+/** One step of the video flow: init, then a batch of ranged part PUTs, then finalize, then poll. */
+async function videoStep(token: string, owner: string, m: MediaRef, prev: VideoState | undefined): Promise<{ urn: string } | { wait: number; v: VideoState }> {
+  let v = prev;
+  if (!v) {
+    const { data } = await li(
+      `${API}/rest/videos?action=initializeUpload`,
+      {
+        method: "POST",
+        headers: headers(token),
+        body: JSON.stringify({ initializeUploadRequest: { owner, fileSizeBytes: m.size, uploadCaptions: false, uploadThumbnail: false } }),
+      },
+      "LinkedIn video upload",
+    );
+    const val = data.value ?? {};
+    const instr = (val.uploadInstructions ?? []) as Array<{ uploadUrl: string; firstByte: number; lastByte: number }>;
+    if (!val.video || !instr.length) throw new PlatformError("LinkedIn did not return video upload instructions.", true);
+    v = {
+      urn: val.video,
+      token: val.uploadToken ?? "",
+      parts: instr.map((p) => ({ u: p.uploadUrl, f: p.firstByte, l: p.lastByte })),
+      etags: [],
+      phase: "upload",
+      polls: 0,
+    };
+  }
+
+  if (v.phase === "upload") {
+    for (const p of planParts(v.parts, v.etags.length)) {
+      const len = p.l - p.f + 1;
+      const res = await put(p.u, await m.open({ offset: p.f, length: len }), len, "application/octet-stream", "LinkedIn video upload");
+      const etag = res.headers.get("etag");
+      if (!etag) throw new PlatformError("LinkedIn did not return an upload part id (ETag).", true);
+      v = { ...v, etags: [...v.etags, etag] };
+    }
+    if (v.etags.length < v.parts.length) return { wait: 1000, v };
+    await li(
+      `${API}/rest/videos?action=finalizeUpload`,
+      {
+        method: "POST",
+        headers: headers(token),
+        body: JSON.stringify({ finalizeUploadRequest: { video: v.urn, uploadToken: v.token, uploadedPartIds: v.etags } }),
+      },
+      "LinkedIn video finalize",
+    );
+    v = { ...v, phase: "poll" };
+  }
+
+  const { data } = await li(`${API}/rest/videos/${encodeURIComponent(v.urn)}`, { headers: headers(token) }, "LinkedIn video status");
+  if (data.status === "AVAILABLE") return { urn: v.urn };
+  if (data.status === "PROCESSING_FAILED") throw new PlatformError("LinkedIn could not process the video. Try a different file.");
+  if (v.polls >= MAX_POLLS) throw new PlatformError("LinkedIn video processing timed out.", true);
+  return { wait: 5000, v: { ...v, polls: v.polls + 1 } };
+}
+
+// ---------- platform ----------
+
+async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
+  const token = ctx.account.tokens.accessToken;
+  const owner = `urn:li:person:${ctx.account.platformUserId}`;
+  const images = input.media.filter((m) => m.mime.startsWith("image/"));
+  const videos = input.media.filter((m) => m.mime.startsWith("video/"));
+  if (images.length + videos.length !== input.media.length) throw new PlatformError("LinkedIn only accepts images and video.");
+  if (videos.length && images.length) throw new PlatformError("LinkedIn cannot mix a video with images in one post.");
+  if (videos.length > 1) throw new PlatformError("LinkedIn allows one video per post.");
+  if (images.length > MAX_IMAGES) throw new PlatformError(`LinkedIn allows at most ${MAX_IMAGES} images per post.`);
+  if (input.text.length > MAX_CHARS) throw new PlatformError(`LinkedIn posts are limited to ${MAX_CHARS} characters.`);
+
+  const st = input.state as { images?: string[]; video?: VideoState };
+  let content: Json | undefined;
+  if (images.length) {
+    const urns = st.images ?? [];
+    for (let i = urns.length; i < images.length; i++) urns.push(await uploadImage(token, owner, images[i]));
+    content = urns.length === 1 ? { media: { id: urns[0] } } : { multiImage: { images: urns.map((id) => ({ id })) } };
+  } else if (videos.length) {
+    const r = await videoStep(token, owner, videos[0], st.video);
+    if ("wait" in r) return { kind: "wait", afterMs: r.wait, state: { video: r.v } };
+    content = { media: { id: r.urn } };
+  }
+
+  const { res, data } = await li(
+    `${API}/rest/posts`,
+    {
+      method: "POST",
+      headers: headers(token),
+      body: JSON.stringify({
+        author: owner,
+        commentary: escapeCommentary(input.text),
+        visibility: "PUBLIC",
+        distribution: { feedDistribution: "MAIN_FEED", targetEntities: [], thirdPartyDistributionChannels: [] },
+        ...(content && { content }),
+        lifecycleState: "PUBLISHED",
+        isReshareDisabledByAuthor: false,
+      }),
+    },
+    "LinkedIn post failed",
+  );
+  const urn = res.headers.get("x-restli-id") ?? res.headers.get("x-linkedin-id") ?? (data.id as string | undefined);
+  if (!urn) return { kind: "done", platformPostId: "", url: null };
+  return { kind: "done", platformPostId: urn, url: `https://www.linkedin.com/feed/update/${urn}` };
+}
+
+export const linkedin: Platform = {
+  id: "linkedin",
+  name: "LinkedIn",
+  appFields: [
+    { key: "clientId", label: "Client ID" },
+    { key: "clientSecret", label: "Client Secret", secret: true },
+  ],
+  connect: {
+    kind: "oauth",
+    authorizeUrl: ({ app, redirectUri, state }) => {
+      const u = new URL("https://www.linkedin.com/oauth/v2/authorization");
+      u.search = new URLSearchParams({
+        response_type: "code",
+        client_id: app.clientId,
+        redirect_uri: redirectUri,
+        state,
+        scope: "openid profile w_member_social",
+      }).toString();
+      return u.toString();
+    },
+    async exchange({ app, redirectUri, code }): Promise<ConnectedAccount[]> {
+      if (!app.clientId || !app.clientSecret) throw new PlatformError("Add your LinkedIn Client ID and Client Secret first.");
+      const tr = await fetch("https://www.linkedin.com/oauth/v2/accessToken", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: redirectUri,
+          client_id: app.clientId,
+          client_secret: app.clientSecret,
+        }),
+      });
+      const t = (await tr.json().catch(() => ({}))) as Json;
+      if (!tr.ok || !t.access_token) {
+        throw new PlatformError(`LinkedIn sign-in failed: ${t.error_description ?? t.error ?? tr.status}`, tr.status >= 500);
+      }
+      const { data: me } = await li(`${API}/v2/userinfo`, { headers: { authorization: `Bearer ${t.access_token}` } }, "LinkedIn profile lookup");
+      return [
+        {
+          platformUserId: String(me.sub),
+          username: null,
+          displayName: me.name ?? ([me.given_name, me.family_name].filter(Boolean).join(" ") || null),
+          avatarUrl: me.picture ?? null,
+          tokens: {
+            accessToken: t.access_token,
+            refreshToken: t.refresh_token ?? null,
+            expiresAt: Date.now() + (Number(t.expires_in) || 5_184_000) * 1000,
+          },
+        },
+      ];
+    },
+  },
+  // Only partner apps get refresh tokens; for everyone else an expiring token means reconnect.
+  refresh: async ({ app, tokens }) => {
+    if (!tokens.refreshToken) throw new PlatformError("LinkedIn access tokens last about 60 days and cannot be refreshed for this app. Reconnect the account.", false, true);
+    const r = await fetch("https://www.linkedin.com/oauth/v2/accessToken", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refreshToken,
+        client_id: app.clientId,
+        client_secret: app.clientSecret,
+      }),
+    });
+    const t = (await r.json().catch(() => ({}))) as Json;
+    if (!r.ok || !t.access_token) {
+      throw new PlatformError(`LinkedIn token refresh failed: ${t.error_description ?? t.error ?? r.status}`, r.status >= 500, r.status < 500);
+    }
+    return {
+      accessToken: t.access_token,
+      refreshToken: t.refresh_token ?? tokens.refreshToken,
+      expiresAt: Date.now() + (Number(t.expires_in) || 5_184_000) * 1000,
+    };
+  },
+  publish: async (ctx, input) => {
+    try {
+      return await run(ctx, input);
+    } catch (e) {
+      if (e instanceof PlatformError) return { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect || undefined };
+      return { kind: "error", message: e instanceof Error ? e.message : "LinkedIn publish failed", retryable: true };
+    }
+  },
+  limits: { maxChars: MAX_CHARS, maxImages: MAX_IMAGES, allowsVideo: true, textOnly: true },
+};

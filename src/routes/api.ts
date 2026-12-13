@@ -1,0 +1,266 @@
+import { Hono } from "hono";
+import type { Env } from "../env";
+import { checkPassword, clearCookie, createApiKey, loginBlocked, noteLoginFailure, sessionCookie, verifySession } from "../lib/auth";
+import { checkUpload, storeUpload } from "../lib/media";
+import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import {
+  accountDTO,
+  deleteSetting,
+  getAppCreds,
+  getMediaRows,
+  getPostRow,
+  getSetting,
+  listAccountRows,
+  mediaDTO,
+  postDTOs,
+  setAppCreds,
+  setSetting,
+  upsertAccounts,
+} from "../lib/store";
+import { PLATFORM_ORDER, getPlatform } from "../platforms";
+import type { ApiKeyDTO, Bootstrap, CreatePost, PlatformInfo } from "../shared/api";
+import { PLATFORM_NOTES } from "../shared/platform-notes";
+import { cancelDelivery } from "../scheduler/delivery";
+import { startOAuth } from "./oauth";
+
+export const api = new Hono<{ Bindings: Env }>();
+
+const err = (message: string, status = 400) => Response.json({ error: message }, { status });
+
+api.post("/login", async (c) => {
+  const ip = c.req.header("cf-connecting-ip") ?? "local";
+  if (loginBlocked(ip)) return err("Too many attempts. Try again in 15 minutes.", 429);
+  const { password } = await c.req.json<{ password?: string }>().catch(() => ({ password: "" }));
+  if (!(await checkPassword(c.env, password ?? ""))) {
+    noteLoginFailure(ip);
+    await new Promise((r) => setTimeout(r, 500));
+    return err("Wrong password.", 401);
+  }
+  return new Response(null, { status: 204, headers: { "set-cookie": await sessionCookie(c.env) } });
+});
+
+api.post("/logout", () => new Response(null, { status: 204, headers: { "set-cookie": clearCookie() } }));
+
+api.get("/session", async (c) => c.json({ authed: await verifySession(c.env, c.req.header("cookie") ?? null) }));
+
+// Everything below needs the admin session.
+api.use("*", async (c, next) => {
+  if (!(await verifySession(c.env, c.req.header("cookie") ?? null))) return err("Sign in first.", 401);
+  // Same-origin only for state-changing calls (cookie is SameSite=Lax; this blocks cross-site form posts too).
+  if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+    const origin = c.req.header("origin");
+    if (origin && origin !== new URL(c.req.url).origin) return err("Bad origin.", 403);
+  }
+  await next();
+});
+
+async function platformInfos(env: Env, origin: string, counts: Map<string, number>): Promise<PlatformInfo[]> {
+  return Promise.all(
+    PLATFORM_ORDER.map(async (id) => {
+      const p = getPlatform(id)!;
+      const creds = p.appFields.length ? await getAppCreds(env, id) : null;
+      return {
+        id,
+        name: p.name,
+        connectKind: p.connect.kind,
+        appFields: p.appFields,
+        credentialFields: p.connect.kind === "credentials" ? p.connect.fields : [],
+        callbackUrl: `${origin}/oauth/${id}/callback`,
+        appConfigured: p.appFields.length === 0 || !!(creds && p.appFields.every((f) => creds[f.key])),
+        accountCount: counts.get(id) ?? 0,
+        limits: p.limits,
+        docsUrl: PLATFORM_NOTES[id].docsUrl,
+      };
+    }),
+  );
+}
+
+api.get("/bootstrap", async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const rows = await listAccountRows(c.env);
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.platform, (counts.get(r.platform) ?? 0) + 1);
+  const [keys, posts, tz] = await c.env.DB.batch([
+    c.env.DB.prepare("SELECT COUNT(*) AS n FROM api_keys"),
+    c.env.DB.prepare("SELECT COUNT(*) AS n FROM posts WHERE status != 'draft'"),
+    c.env.DB.prepare("SELECT value FROM settings WHERE key = 'timezone'"),
+  ]);
+  const body: Bootstrap = {
+    instanceUrl: origin,
+    showSocial0Link: c.env.SHOW_SOCIAL0_LINK !== "false",
+    timezone: (tz.results[0] as { value: string } | undefined)?.value ?? "UTC",
+    platforms: await platformInfos(c.env, origin, counts),
+    accounts: rows.map(accountDTO),
+    setup: {
+      platformsConnected: counts.size,
+      apiKeyCreated: (keys.results[0] as { n: number }).n > 0,
+      postScheduled: (posts.results[0] as { n: number }).n > 0,
+    },
+  };
+  return c.json(body);
+});
+
+api.put("/settings", async (c) => {
+  const { timezone } = await c.req.json<{ timezone?: string }>();
+  if (timezone) {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: timezone });
+    } catch {
+      return err("Unknown time zone.");
+    }
+    await setSetting(c.env, "timezone", timezone);
+  }
+  return c.body(null, 204);
+});
+
+api.put("/platforms/:id/app", async (c) => {
+  const p = getPlatform(c.req.param("id"));
+  if (!p || !p.appFields.length) return err("Unknown platform.", 404);
+  const { values } = await c.req.json<{ values: Record<string, string> }>();
+  const clean: Record<string, string> = {};
+  for (const f of p.appFields) {
+    const v = (values?.[f.key] ?? "").trim();
+    if (!v) return err(`${f.label} is required.`);
+    if (v.length > 500) return err(`${f.label} is too long.`);
+    clean[f.key] = v;
+  }
+  await setAppCreds(c.env, p.id, clean);
+  const origin = new URL(c.req.url).origin;
+  const counts = new Map((await listAccountRows(c.env)).map((r) => [r.platform, 1]));
+  return c.json((await platformInfos(c.env, origin, counts)).find((i) => i.id === p.id));
+});
+
+api.delete("/platforms/:id/app", async (c) => {
+  const p = getPlatform(c.req.param("id"));
+  if (!p) return err("Unknown platform.", 404);
+  await deleteSetting(c.env, `app:${p.id}`);
+  return c.body(null, 204);
+});
+
+api.post("/platforms/:id/connect", async (c) => {
+  const p = getPlatform(c.req.param("id"));
+  if (!p) return err("Unknown platform.", 404);
+  if (p.connect.kind === "oauth") {
+    const r = await startOAuth(c.env, p, new URL(c.req.url).origin);
+    return "error" in r ? err(r.error) : c.json(r);
+  }
+  const { values } = await c.req.json<{ values: Record<string, string> }>();
+  try {
+    const accounts = await upsertAccounts(c.env, p.id, await p.connect.verify(values ?? {}));
+    return c.json({ accounts });
+  } catch (e) {
+    return err(e instanceof Error ? e.message : "Couldn't connect.");
+  }
+});
+
+api.delete("/accounts/:id", async (c) => {
+  const id = c.req.param("id");
+  const open = await c.env.DB.prepare("SELECT id FROM deliveries WHERE account_id = ? AND status IN ('pending','running')").bind(id).all<{ id: string }>();
+  for (const d of open.results) await cancelDelivery(c.env, d.id);
+  await c.env.DB.batch([
+    c.env.DB.prepare("UPDATE deliveries SET status = 'failed', error = 'Account disconnected' WHERE account_id = ? AND status IN ('pending','running')").bind(id),
+    c.env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(id),
+  ]);
+  return c.body(null, 204);
+});
+
+// ---------- posts ----------
+
+const toInt = (v: string | undefined) => (v ? Number(v) || undefined : undefined);
+
+api.get("/posts", async (c) => {
+  const { rows } = await listPosts(c.env, {
+    status: c.req.query("status"),
+    from: toInt(c.req.query("from")),
+    to: toInt(c.req.query("to")),
+    limit: 200,
+  });
+  return c.json(await postDTOs(c.env, rows, new URL(c.req.url).origin));
+});
+
+api.post("/posts", async (c) => {
+  const body = await c.req.json<CreatePost>();
+  return c.json(await createPost(c.env, normalize(body), new URL(c.req.url).origin));
+});
+
+api.get("/posts/:id", async (c) => {
+  const row = await getPostRow(c.env, c.req.param("id"));
+  if (!row) return err("Not found.", 404);
+  const [dto] = await postDTOs(c.env, [row], new URL(c.req.url).origin);
+  const ev = await c.env.DB.prepare("SELECT type, message, created_at FROM events WHERE post_id = ? ORDER BY id").bind(row.id).all<{
+    type: string;
+    message: string | null;
+    created_at: number;
+  }>();
+  dto.events = ev.results.map((e) => ({ type: e.type, message: e.message, createdAt: e.created_at }));
+  return c.json(dto);
+});
+
+api.patch("/posts/:id", async (c) => {
+  const body = await c.req.json<Partial<CreatePost>>();
+  return c.json(await updatePost(c.env, c.req.param("id"), body, new URL(c.req.url).origin));
+});
+
+api.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : err("Not found.", 404)));
+
+api.post("/posts/:id/retry", async (c) =>
+  c.json(await publishExisting(c.env, c.req.param("id"), { onlyFailed: true }, new URL(c.req.url).origin)),
+);
+
+api.post("/posts/:id/publish", async (c) => c.json(await publishExisting(c.env, c.req.param("id"), {}, new URL(c.req.url).origin)));
+
+// ---------- media ----------
+
+api.post("/media", async (c) => {
+  const mime = (c.req.header("content-type") ?? "").split(";")[0].trim();
+  const size = Number(c.req.header("content-length"));
+  const filename = (c.req.header("x-filename") ?? "upload").slice(0, 200);
+  const bad = checkUpload(mime, size);
+  if (bad) return err(bad, bad.includes("100 MB") ? 413 : 400);
+  const { id } = await storeUpload(c.env, c.req.raw.body!, size, mime, filename);
+  const [row] = await getMediaRows(c.env, [id]);
+  return c.json(await mediaDTO(c.env, row, new URL(c.req.url).origin));
+});
+
+// ---------- API keys ----------
+
+api.get("/keys", async (c) => {
+  const r = await c.env.DB.prepare("SELECT id, name, prefix, created_at, last_used_at FROM api_keys ORDER BY created_at DESC").all<{
+    id: string;
+    name: string;
+    prefix: string;
+    created_at: number;
+    last_used_at: number | null;
+  }>();
+  const out: ApiKeyDTO[] = r.results.map((k) => ({ id: k.id, name: k.name, prefix: k.prefix, createdAt: k.created_at, lastUsedAt: k.last_used_at }));
+  return c.json(out);
+});
+
+api.post("/keys", async (c) => {
+  const { name } = await c.req.json<{ name?: string }>().catch(() => ({ name: "" }));
+  return c.json(await createApiKey(c.env, (name ?? "").trim().slice(0, 60) || "API key"));
+});
+
+api.delete("/keys/:id", async (c) => {
+  await c.env.DB.prepare("DELETE FROM api_keys WHERE id = ?").bind(c.req.param("id")).run();
+  return c.body(null, 204);
+});
+
+api.onError((e) => {
+  if (e instanceof InputError) return err(e.message);
+  console.error(e);
+  return err("Something went wrong. Check `wrangler tail` for details.", 500);
+});
+
+function normalize(b: CreatePost): CreatePost {
+  return {
+    text: String(b.text ?? "").slice(0, 10_000),
+    mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String).slice(0, 20) : [],
+    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String).slice(0, 50) : [],
+    options: b.options && typeof b.options === "object" ? b.options : {},
+    scheduledAt: b.scheduledAt == null ? null : Number(b.scheduledAt),
+    draft: !!b.draft,
+  };
+}
+
+export { normalize, getSetting };

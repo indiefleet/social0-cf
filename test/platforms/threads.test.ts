@@ -1,0 +1,119 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { threads, threadsPlan } from "../../src/platforms/threads";
+import { containerStep, mapMetaError, truncate, type ContainerApi } from "../../src/platforms/meta-common";
+import type { MediaRef } from "../../src/platforms/types";
+
+const media = (mime: string, n = 1): MediaRef => ({ id: `m${n}`, mime, size: 1, filename: "f", url: `https://x/${n}`, open: async () => new ReadableStream() });
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("truncate", () => {
+  it("keeps short text and ellipsizes long text to the cap", () => {
+    expect(truncate("  hi ", 500)).toBe("hi");
+    const t = truncate("a".repeat(600), 500);
+    expect(t.length).toBe(500);
+    expect(t.endsWith("...")).toBe(true);
+  });
+});
+
+describe("mapMetaError", () => {
+  it("prefers the user-facing message", () => {
+    expect(mapMetaError(400, { error: { message: "raw", error_user_msg: "Nice msg", code: 100 } }).message).toBe("Nice msg");
+  });
+  it("flags dead tokens as reconnect, not retryable", () => {
+    const f = mapMetaError(400, { error: { message: "Invalid OAuth access token", code: 190 } });
+    expect(f).toMatchObject({ reconnect: true, retryable: false });
+  });
+  it("flags rate limits and 5xx as retryable", () => {
+    expect(mapMetaError(400, { error: { code: 4, message: "limit" } }).retryable).toBe(true);
+    expect(mapMetaError(503, {}).retryable).toBe(true);
+    expect(mapMetaError(400, { error: { code: 100, message: "bad" } }).retryable).toBe(false);
+  });
+  it("maps missing permissions to a reconnect hint", () => {
+    const f = mapMetaError(403, { error: { message: "(#200) Requires pages_manage_posts permission to be granted", code: 200 } });
+    expect(f.reconnect).toBe(true);
+  });
+});
+
+describe("threadsPlan", () => {
+  it("builds text, single media and carousel bodies", () => {
+    expect(threadsPlan("hi", []).main([])).toEqual({ media_type: "TEXT", text: "hi" });
+    expect(threadsPlan("hi", [media("video/mp4")]).main([])).toMatchObject({ media_type: "VIDEO", video_url: "https://x/1" });
+    const c = threadsPlan("hi", [media("image/png", 1), media("video/mp4", 2)]);
+    expect(c.children).toHaveLength(2);
+    expect(c.children![1]).toMatchObject({ media_type: "VIDEO", is_carousel_item: true });
+    expect(c.main(["a", "b"])).toMatchObject({ media_type: "CAROUSEL", children: "a,b" });
+  });
+  it("truncates text to 500 characters", () => {
+    expect((threadsPlan("a".repeat(700), []).main([]) as any).text).toHaveLength(500);
+  });
+});
+
+const api = (): ContainerApi => ({
+  label: "Threads", base: "https://g/v1", userId: "u1", token: "tok", createPath: "threads", publishPath: "threads_publish",
+  statusField: "status", bearer: false, permalink: async () => "https://p/1",
+});
+
+describe("containerStep state machine", () => {
+  it("text: create -> wait -> status FINISHED -> publish", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/u1/threads_publish")) return json({ id: "post1" });
+      if (url.includes("/u1/threads")) return json({ id: "c1" });
+      return json({ status: "FINISHED" });
+    }));
+    const plan = threadsPlan("hi", []);
+    const s1 = await containerStep(api(), plan, {});
+    expect(s1).toMatchObject({ kind: "wait", state: { phase: "main", id: "c1" } });
+    const s2 = await containerStep(api(), plan, (s1 as any).state);
+    expect(s2).toEqual({ kind: "done", platformPostId: "post1", url: "https://p/1" });
+  });
+
+  it("keeps waiting while IN_PROGRESS and counts polls", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ status: "IN_PROGRESS" })));
+    const r = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", n: 2 });
+    expect(r).toMatchObject({ kind: "wait", state: { n: 3 } });
+  });
+
+  it("fails on ERROR and times out", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ status: "ERROR", error_message: "bad codec" })));
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false });
+    vi.stubGlobal("fetch", vi.fn(async () => json({ status: "IN_PROGRESS" })));
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", n: 120 })).toMatchObject({ kind: "error" });
+  });
+
+  it("carousel: children first, then waits for all, then main container", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("fields=")) return json({ status: "FINISHED" });
+      return json({ id: `id${++n}` });
+    }));
+    const plan = threadsPlan("c", [media("image/png", 1), media("image/png", 2)]);
+    const s1 = await containerStep(api(), plan, {});
+    expect(s1).toMatchObject({ kind: "wait", state: { phase: "children", ids: ["id1", "id2"] } });
+    const s2 = await containerStep(api(), plan, (s1 as any).state);
+    expect(s2).toMatchObject({ kind: "wait", state: { phase: "main", id: "id3" } });
+  });
+
+  it("does not auto-retry once the publish request was sent", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("threads_publish")) throw new Error("boom");
+      return json({ status: "FINISHED" });
+    }));
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false });
+  });
+});
+
+describe("threads module", () => {
+  it("has the expected contract", () => {
+    expect(threads.limits).toMatchObject({ maxChars: 500, textOnly: true });
+    expect(threads.appFields.map((f) => f.key)).toEqual(["appId", "appSecret"]);
+    const url = (threads.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
+    expect(url).toContain("threads.net/oauth/authorize");
+    expect(url).toContain("threads_content_publish");
+  });
+  it("rejects empty posts", async () => {
+    const r = await threads.publish({ account: { platformUserId: "1", tokens: { accessToken: "t" } } } as any, { text: " ", media: [], options: {}, state: {} });
+    expect(r.kind).toBe("error");
+  });
+});
