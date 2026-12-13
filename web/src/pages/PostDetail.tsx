@@ -5,6 +5,7 @@ import type { PostDTO } from "../../../src/shared/api";
 import { api } from "../lib/api";
 import { fmtTime, useApp } from "../lib/app";
 import { DELIVERY_STATUS, POST_STATUS } from "../lib/status";
+import { usePostRefresh } from "../lib/polling";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { ErrorBox, PageHeader, Spinner, StatusPill, button, card, cx, useToast } from "../components/ui";
 import { postTime } from "./Posts";
@@ -18,20 +19,19 @@ export default function PostDetail() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (quiet = false) => {
     try { setPost(await api<PostDTO>("GET", `/api/posts/${id}`)); setErr(null); }
-    catch (e) { setErr(e instanceof Error ? e.message : "Could not load post"); }
+    catch (e) {
+      // A failed background refresh keeps the post on screen; the next poll tries again.
+      if (quiet) console.warn("Refreshing the post failed", e);
+      else setErr(e instanceof Error ? e.message : "Could not load post");
+    }
   }, [id]);
   useEffect(() => { load(); }, [load]);
+  const refresh = useCallback(() => { load(true); }, [load]);
+  usePostRefresh(post ? [post] : null, refresh);
 
-  const live = post?.status === "publishing" || post?.deliveries.some((d) => d.status === "running");
-  useEffect(() => {
-    if (!live) return;
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, [live, load]);
-
-  if (err) return <ErrorBox message={err} onRetry={load} />;
+  if (err) return <ErrorBox message={err} onRetry={() => load()} />;
   if (!post) return <Spinner />;
   const st = POST_STATUS[post.status];
   const tz = boot.timezone;

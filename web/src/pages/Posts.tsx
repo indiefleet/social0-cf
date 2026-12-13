@@ -5,6 +5,7 @@ import type { PostDTO } from "../../../src/shared/api";
 import { api } from "../lib/api";
 import { fmtTime, useApp } from "../lib/app";
 import { DELIVERY_STATUS, POST_STATUS } from "../lib/status";
+import { usePostRefresh } from "../lib/polling";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { ErrorBox, PageHeader, Spinner, StatusPill, Tabs, button, card, cx, useToast } from "../components/ui";
 
@@ -66,17 +67,16 @@ export default function Posts() {
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setPosts(null);
     try { setPosts(await api<PostDTO[]>("GET", `/api/posts?status=${tab}`)); setErr(null); }
-    catch (e) { setErr(e instanceof Error ? e.message : "Could not load posts"); }
+    catch (e) {
+      // A failed background refresh keeps the list on screen; the next poll tries again.
+      if (quiet) console.warn("Refreshing posts failed", e);
+      else setErr(e instanceof Error ? e.message : "Could not load posts");
+    }
   }, [tab]);
 
   useEffect(() => { load(); }, [load]);
-
-  const live = posts?.some((p) => p.status === "publishing" || p.deliveries.some((d) => d.status === "running")) ?? false;
-  useEffect(() => {
-    if (!live) return;
-    const id = setInterval(() => load(true), 5000);
-    return () => clearInterval(id);
-  }, [live, load]);
+  const refresh = useCallback(() => { load(true); }, [load]);
+  usePostRefresh(posts, refresh);
 
   async function act(p: PostDTO, what: "retry" | "delete") {
     if (what === "delete" && !confirm("Delete this post? This cannot be undone.")) return;
