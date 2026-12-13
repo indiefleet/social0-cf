@@ -21,7 +21,7 @@ function FieldInputs({ fields, values, set }: { fields: AppFieldDTO[]; values: R
         <Field key={f.key} label={f.label} help={f.help}>
           <input
             type={f.secret ? "password" : "text"} value={values[f.key] ?? ""} onChange={(e) => set(f.key, e.target.value)}
-            autoComplete="off" spellCheck={false} required className={cx(inputCls, "font-mono")}
+            autoComplete="off" spellCheck={false} required={!f.optional} className={cx(inputCls, "font-mono")}
           />
         </Field>
       ))}

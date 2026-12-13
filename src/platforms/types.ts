@@ -80,6 +80,8 @@ export type AppField = {
   label: string;
   secret?: boolean;
   help?: string;
+  // The form won't require it.
+  optional?: boolean;
 };
 
 export type OAuthConnect = {

@@ -120,7 +120,7 @@ api.put("/platforms/:id/app", async (c) => {
   const clean: Record<string, string> = {};
   for (const f of p.appFields) {
     const v = (values?.[f.key] ?? "").trim();
-    if (!v) return err(`${f.label} is required.`);
+    if (!v && !f.optional) return err(`${f.label} is required.`);
     if (v.length > 500) return err(`${f.label} is too long.`);
     clean[f.key] = v;
   }

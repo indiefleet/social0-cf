@@ -28,7 +28,7 @@
 
 export type PlatformId = "bluesky" | "x" | "linkedin" | "threads" | "instagram" | "facebook" | "tiktok";
 
-export type AppFieldDTO = { key: string; label: string; secret?: boolean; help?: string };
+export type AppFieldDTO = { key: string; label: string; secret?: boolean; help?: string; optional?: boolean };
 
 export type PlatformInfo = {
   id: PlatformId;

@@ -345,7 +345,7 @@ export const bluesky: Platform = {
     fields: [
       { key: "identifier", label: "Handle or email", help: "For example you.bsky.social" },
       { key: "appPassword", label: "App password", secret: true, help: "Create one at bsky.app/settings/app-passwords. Never use your main password." },
-      { key: "service", label: "PDS URL (optional)", help: "Leave empty for bsky.social." },
+      { key: "service", label: "PDS URL (optional)", help: "Leave empty for bsky.social.", optional: true },
     ],
     async verify(values): Promise<ConnectedAccount[]> {
       const identifier = values.identifier?.trim().replace(/^@/, "");
