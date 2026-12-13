@@ -1,0 +1,28 @@
+{
+  "name": "social0-cf",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Social0 for Cloudflare: a free, open-source social media scheduler you deploy to your own Cloudflare account. Drive it from the dashboard, the Social0 CLI or MCP.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "npm run build:web && wrangler dev",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "npm run build:web",
+    "build:web": "vite build --config web/vite.config.ts",
+    "deploy": "npm run build && wrangler deploy",
+    "setup": "node scripts/setup.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "hono": "^4.6.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.8.0",
+    "@cloudflare/workers-types": "^4.20241205.0",
+    "typescript": "^5.6.0",
+    "vitest": "~3.0.0",
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,4 @@
+# Password for your admin login. Pick a long one.
+ADMIN_PASSWORD=
+# Any long random string (e.g. `openssl rand -base64 32`). Encrypts your tokens and keys. Don't change it later.
+ENCRYPTION_KEY=
