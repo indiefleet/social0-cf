@@ -14,7 +14,7 @@ export const UPLOAD_VIDEO_TYPES = ["video/mp4", "video/quicktime", "video/webm"]
 const MB = 1024 * 1024;
 /** Largest still image each publisher accepts (src/platforms/*). Others take what the composer sends. */
 const IMAGE_BYTE_CAPS: Partial<Record<PlatformId, { still: number; gif: number }>> = {
-  bluesky: { still: 1_000_000, gif: 1_000_000 },
+  bluesky: { still: 2_000_000, gif: 2_000_000 },
   x: { still: 5 * MB, gif: 15 * MB },
 };
 /** What the composer shrinks images to when no selected platform needs less. */

@@ -71,6 +71,6 @@ describe("composer limits", () => {
     expect(imageByteCap(["linkedin"], "image/jpeg")).toBe(DEFAULT_IMAGE_CAP);
     expect(imageByteCap(["x"], "image/jpeg")).toBe(5 * 1024 * 1024);
     expect(imageByteCap(["x"], "image/gif")).toBe(DEFAULT_IMAGE_CAP);
-    expect(imageByteCap(["x", "bluesky"], "image/png")).toBe(1_000_000);
+    expect(imageByteCap(["x", "bluesky"], "image/png")).toBe(2_000_000);
   });
 });

@@ -58,7 +58,7 @@ Every platform except Bluesky needs you to create your own developer app. Becaus
 
 | Platform | What you need | Test-mode limits to know |
 | --- | --- | --- |
-| Bluesky | Handle + [app password](https://bsky.app/settings/app-passwords) | None. Free. Images up to 1 MB each here (Bluesky rejects larger). |
+| Bluesky | Handle + [app password](https://bsky.app/settings/app-passwords) | None. Free. Images up to 2 MB each (the current lexicon limit). |
 | X | Your own X developer app (OAuth 2.0 client ID + secret) | X's API is **pay-per-use**: you buy credits upfront and each post costs about $0.015 ($0.20 if it contains a link). No free tier. |
 | LinkedIn | A LinkedIn app with *Share on LinkedIn* + *Sign In with OpenID Connect* | Self-serve, no review. Tokens last 60 days, so you reconnect about every two months. Personal profile only. |
 | Threads | A Meta app with the Threads use case; add yourself as a **Threads Tester** | Can only post to tester accounts (that's you). 250 posts/day. |
