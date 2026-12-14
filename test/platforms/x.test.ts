@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP } from "../../src/platforms/x";
 import type { MediaRef, PlatformCtx } from "../../src/platforms/types";
 
@@ -11,6 +11,12 @@ const ctx = (): PlatformCtx => ({
 const media = (mime: string, size: number): MediaRef => ({
   id: "m", mime, size, filename: "f", url: "u", open: async () => new Blob([new Uint8Array(1)]).stream() as ReadableStream<Uint8Array>,
 });
+// Never reach a real platform API: any call a test did not stub fails loudly.
+beforeEach(() =>
+  vi.stubGlobal("fetch", async (url: string) => {
+    throw new Error(`unexpected network call to ${url}`);
+  }),
+);
 afterEach(() => vi.unstubAllGlobals());
 
 describe("chunk planning", () => {
