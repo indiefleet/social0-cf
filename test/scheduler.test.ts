@@ -1,0 +1,430 @@
+// Scheduling and data integrity: the Delivery Durable Object, post lifecycle
+// (create/update/publish/delete), status rollups and account disconnects,
+// run against a real SQLite-backed D1 double and in-memory Durable Objects.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Platform, StepResult, Tokens } from "../src/platforms/types";
+import { fakeEnv } from "./helpers/fakes";
+
+const fake = vi.hoisted(() => ({
+  publish: vi.fn(),
+  refresh: vi.fn(),
+}));
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {
+    constructor(
+      protected ctx: unknown,
+      protected env: unknown,
+    ) {}
+  },
+}));
+
+vi.mock("../src/platforms", () => {
+  const limits = { maxChars: 280, maxImages: 4, allowsVideo: true, textOnly: true };
+  const make = (id: string): Platform =>
+    ({
+      id,
+      name: id.toUpperCase(),
+      appFields: [],
+      connect: { kind: "credentials", fields: [], verify: async () => [] },
+      limits,
+      publish: (...a: unknown[]) => fake.publish(...a),
+      refresh: (...a: unknown[]) => fake.refresh(...a),
+    }) as unknown as Platform;
+  const all: Record<string, Platform> = { x: make("x"), bluesky: make("bluesky") };
+  return { PLATFORMS: all, PLATFORM_ORDER: Object.keys(all), getPlatform: (id: string) => all[id] ?? null };
+});
+
+// Imported after the mocks above are registered.
+const { createPost, updatePost, deletePost, publishExisting, listPosts, validatePost, disconnectAccount } = await import("../src/lib/posts");
+const { upsertAccounts, deliveriesFor, getMediaRows, postDTOs, refreshPostStatus, getPostRow } = await import("../src/lib/store");
+const { PlatformError } = await import("../src/platforms/types");
+
+type Env = ReturnType<typeof fakeEnv>;
+type Row = Record<string, unknown>;
+
+let env: Env;
+const HOUR = 3_600_000;
+
+beforeEach(() => {
+  env = fakeEnv();
+  fake.publish.mockReset();
+  fake.refresh.mockReset();
+  fake.publish.mockImplementation(async (): Promise<StepResult> => ({ kind: "done", platformPostId: "p1", url: "https://x.test/p1" }));
+});
+afterEach(() => vi.useRealTimers());
+
+async function account(platform: "x" | "bluesky" = "x", user = "u1", tokens: Tokens = { accessToken: "a" }) {
+  const [a] = await upsertAccounts(env, platform, [{ platformUserId: user, username: user, displayName: null, avatarUrl: null, tokens }]);
+  return a.id;
+}
+
+const deliveries = (postId: string) => env.DB.rows<Row>("SELECT * FROM deliveries WHERE post_id = ? ORDER BY account_id", postId);
+const post = (id: string) => env.DB.rows<Row>("SELECT * FROM posts WHERE id = ?", id)[0];
+const obj = (deliveryId: string) => env.DELIVERY.get(env.DELIVERY.idFromName(deliveryId)) as unknown as { alarm(): Promise<void> };
+const alarmAt = (deliveryId: string) => env.DELIVERY.state(deliveryId)?.alarm ?? null;
+
+describe("Delivery alarm", () => {
+  it("publishes once and records it", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    await obj(p.deliveries[0].id).alarm();
+    expect(fake.publish).toHaveBeenCalledTimes(1);
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "published", platform_post_id: "p1" });
+    expect(post(p.id).status).toBe("published");
+  });
+
+  it("does not publish again when saving the result fails after the platform accepted the post", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const did = p.deliveries[0].id;
+    fake.publish.mockImplementation(async () => {
+      env.DB.failNext = /^UPDATE deliveries/; // D1 blips right after the platform said yes
+      return { kind: "done", platformPostId: "p1", url: null };
+    });
+    // The handler must not throw: a thrown alarm is retried by the runtime, which would publish again.
+    await expect(obj(did).alarm()).resolves.toBeUndefined();
+    expect(alarmAt(did)).not.toBeNull();
+    await obj(did).alarm();
+    expect(fake.publish).toHaveBeenCalledTimes(1);
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "published", platform_post_id: "p1" });
+    expect(post(p.id).status).toBe("published");
+  });
+
+  it("keeps a wait step's state when saving it fails, instead of restarting the upload", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const did = p.deliveries[0].id;
+    fake.publish
+      .mockImplementationOnce(async () => {
+        env.DB.failNext = /^UPDATE deliveries/;
+        return { kind: "wait", afterMs: 5000, state: { uploadId: "u-1" } };
+      })
+      .mockImplementationOnce(async (_ctx: unknown, input: { state: Row }) => {
+        expect(input.state).toEqual({ uploadId: "u-1" });
+        return { kind: "done", platformPostId: "p1", url: null };
+      });
+    await obj(did).alarm(); // publish -> wait, saving fails: replay the saved step next time
+    await obj(did).alarm(); // replays the wait (no platform call)
+    expect(fake.publish).toHaveBeenCalledTimes(1);
+    await obj(did).alarm(); // continues from the saved state
+    expect(fake.publish).toHaveBeenCalledTimes(2);
+    expect(deliveries(p.id)[0].status).toBe("published");
+  });
+
+  it("re-arms itself when D1 is unavailable, instead of leaving the post stuck", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const did = p.deliveries[0].id;
+    env.DB.failNext = /^SELECT \* FROM deliveries WHERE id/;
+    await expect(obj(did).alarm()).resolves.toBeUndefined();
+    expect(fake.publish).not.toHaveBeenCalled();
+    expect(alarmAt(did)).toBeGreaterThan(Date.now());
+    await obj(did).alarm();
+    expect(post(p.id).status).toBe("published");
+  });
+
+  it("gives up after repeated infrastructure failures and marks the delivery failed", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const did = p.deliveries[0].id;
+    env.DB.beforeExec = (sql) => {
+      if (/^SELECT \* FROM deliveries WHERE id/.test(sql)) throw new Error("D1_ERROR: boom");
+    };
+    let runs = 0;
+    while (alarmAt(did) != null && runs < 100) {
+      env.DELIVERY.state(did)!.alarm = null;
+      await obj(did).alarm();
+      runs++;
+    }
+    expect(runs).toBeLessThan(100);
+    env.DB.beforeExec = null;
+    expect(fake.publish).not.toHaveBeenCalled();
+    expect(deliveries(p.id)[0].status).toBe("failed");
+    expect(post(p.id).status).toBe("failed");
+  });
+
+  it("does not publish a delivery deleted between the alarm reading it and starting", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const did = p.deliveries[0].id;
+    let fired = false;
+    env.DB.beforeExec = (sql) => {
+      // The post is deleted (or edited) right as the alarm moves the delivery to running.
+      if (!fired && /^UPDATE deliveries/.test(sql)) {
+        fired = true;
+        env.DB.sqlite.prepare("DELETE FROM deliveries WHERE id = ?").run(did);
+      }
+    };
+    await obj(did).alarm();
+    expect(fired).toBe(true);
+    expect(fake.publish).not.toHaveBeenCalled();
+  });
+});
+
+describe("token refresh", () => {
+  const expired = (): Tokens => ({ accessToken: "old", refreshToken: "r0", expiresAt: Date.now() - 1000 });
+
+  it("retries a transient refresh failure instead of failing the post and asking for a reconnect", async () => {
+    const acc = await account("x", "u1", expired());
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    fake.refresh.mockRejectedValue(new PlatformError("LinkedIn token refresh failed: 503", true, false));
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "running", attempts: 1 });
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+  });
+
+  it("still asks for a reconnect when the platform rejects the refresh token", async () => {
+    const acc = await account("x", "u1", expired());
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    fake.refresh.mockRejectedValue(new PlatformError("invalid_grant", false, true));
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "failed" });
+    expect(deliveries(p.id)[0].error).toMatch(/Reconnect/);
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("reconnect");
+  });
+
+  it("refreshes a rotating refresh token once when two deliveries for one account run together", async () => {
+    const acc = await account("x", "u1", expired());
+    let valid = "r0";
+    let n = 0;
+    fake.refresh.mockImplementation(async ({ tokens }: { tokens: Tokens }) => {
+      // Like X: each refresh token works once and is replaced by a new one.
+      if (tokens.refreshToken !== valid) throw new PlatformError("invalid_grant", false, true);
+      valid = `r${++n}`;
+      await new Promise((r) => setTimeout(r, 5));
+      return { accessToken: `a${n}`, refreshToken: valid, expiresAt: Date.now() + HOUR };
+    });
+    const a = await createPost(env, { text: "one", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const b = await createPost(env, { text: "two", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    await Promise.all([obj(a.deliveries[0].id).alarm(), obj(b.deliveries[0].id).alarm()]);
+    expect(fake.refresh).toHaveBeenCalledTimes(1);
+    expect(fake.publish).toHaveBeenCalledTimes(2);
+    expect(post(a.id).status).toBe("published");
+    expect(post(b.id).status).toBe("published");
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+  });
+});
+
+describe("updatePost", () => {
+  it("keeps the post's id, created time and tracking id", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "draft", mediaIds: [], accountIds: [acc], scheduledAt: null, draft: true });
+    const u = await updatePost(env, p.id, { text: "edited", scheduledAt: Date.now() + HOUR, draft: false });
+    expect(u.id).toBe(p.id);
+    expect(u.status).toBe("scheduled");
+    expect(post(p.id)).toMatchObject({ text: "edited", tracking_id: p.id, created_at: p.createdAt });
+    expect(env.DB.rows<Row>("SELECT id FROM posts")).toHaveLength(1);
+  });
+
+  it("leaves the post untouched when saving the edit fails halfway", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "original", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    env.DB.failNext = /^INSERT INTO deliveries/;
+    await expect(updatePost(env, p.id, { text: "edited" })).rejects.toThrow();
+    expect(post(p.id)).toMatchObject({ text: "original", status: "scheduled" });
+    const ds = deliveries(p.id);
+    expect(ds).toHaveLength(1);
+    expect(ds[0].id).toBe(p.deliveries[0].id);
+    expect(alarmAt(p.deliveries[0].id)).not.toBeNull(); // still armed
+  });
+
+  it("moves the schedule: the old alarm is cancelled and the new one armed at the new time", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    const at = Date.now() + 2 * HOUR;
+    const u = await updatePost(env, p.id, { scheduledAt: at });
+    expect(alarmAt(p.deliveries[0].id)).toBeNull();
+    expect(alarmAt(u.deliveries[0].id)).toBe(at);
+    expect(deliveries(p.id)).toHaveLength(1);
+  });
+
+  it("never re-sends to accounts a rescheduled post already reached", async () => {
+    const a1 = await account("x", "u1");
+    const a2 = await account("bluesky", "u2");
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [a1, a2], scheduledAt: null });
+    const d1 = p.deliveries.find((d) => d.accountId === a1)!;
+    const d2 = p.deliveries.find((d) => d.accountId === a2)!;
+    fake.publish.mockImplementation(async (ctx: { account: { id: string } }) =>
+      ctx.account.id === a1 ? { kind: "done", platformPostId: "ok", url: null } : { kind: "error", message: "nope", retryable: false },
+    );
+    await obj(d1.id).alarm();
+    await obj(d2.id).alarm();
+    expect(post(p.id).status).toBe("partial");
+    // Retry the failed one tomorrow, then edit the text.
+    await publishExisting(env, p.id, { at: Date.now() + 24 * HOUR });
+    expect(post(p.id).status).toBe("scheduled");
+    fake.publish.mockClear();
+    await updatePost(env, p.id, { text: "t2" });
+    const ds = deliveries(p.id);
+    expect(ds.filter((d) => d.account_id === a1)).toEqual([expect.objectContaining({ id: d1.id, status: "published" })]);
+    expect(ds.filter((d) => d.account_id === a2)).toEqual([expect.objectContaining({ status: "pending" })]);
+  });
+
+  it("refuses while a delivery is running", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'running'").run();
+    await expect(updatePost(env, p.id, { text: "x" })).rejects.toThrow(/publishing/);
+    expect(post(p.id).text).toBe("t");
+  });
+
+  it("two concurrent edits never leave two armed deliveries for one account", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    const r = await Promise.allSettled([updatePost(env, p.id, { text: "a" }), updatePost(env, p.id, { text: "b" })]);
+    expect(r.filter((x) => x.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+    expect(env.DB.rows<Row>("SELECT * FROM deliveries")).toHaveLength(1);
+    expect(env.DB.rows<Row>("SELECT * FROM posts")).toHaveLength(1);
+    const armed = [...env.DELIVERY.states.values()].filter((s) => s.alarm != null);
+    expect(armed).toHaveLength(1);
+  });
+});
+
+describe("publishExisting", () => {
+  it("leaves deliveries that are mid-publish alone", async () => {
+    const a1 = await account("x", "u1");
+    const a2 = await account("bluesky", "u2");
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [a1, a2], scheduledAt: null });
+    const running = p.deliveries.find((d) => d.accountId === a1)!;
+    const failed = p.deliveries.find((d) => d.accountId === a2)!;
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'running', state = '{\"uploadId\":\"u-9\"}' WHERE id = ?").run(running.id);
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'failed', attempts = 4, error = 'x' WHERE id = ?").run(failed.id);
+    env.DELIVERY.state(running.id)!.alarm = 12345; // its next wait step
+    await publishExisting(env, p.id);
+    const ds = Object.fromEntries(deliveries(p.id).map((d) => [d.id, d]));
+    expect(ds[running.id]).toMatchObject({ status: "running", state: '{"uploadId":"u-9"}' });
+    expect(alarmAt(running.id)).toBe(12345);
+    expect(ds[failed.id]).toMatchObject({ status: "pending", attempts: 0 });
+    expect(post(p.id).status).toBe("publishing");
+  });
+
+  it("says so when everything left is already publishing", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'running'").run();
+    await expect(publishExisting(env, p.id)).rejects.toThrow(/already publishing/);
+  });
+
+  it("re-publishes the rest of a partial post after the account that succeeded was disconnected", async () => {
+    const a1 = await account("x", "u1");
+    const a2 = await account("bluesky", "u2");
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [a1, a2], scheduledAt: null });
+    const d1 = p.deliveries.find((d) => d.accountId === a1)!;
+    const d2 = p.deliveries.find((d) => d.accountId === a2)!;
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'published', published_at = 1 WHERE id = ?").run(d1.id);
+    env.DB.sqlite.prepare("UPDATE deliveries SET status = 'failed' WHERE id = ?").run(d2.id);
+    env.DB.sqlite.prepare("DELETE FROM accounts WHERE id = ?").run(a1);
+    const out = await publishExisting(env, p.id);
+    expect(out.deliveries.find((d) => d.id === d2.id)?.status).toBe("pending");
+    expect(out.status).toBe("publishing");
+  });
+});
+
+describe("refreshPostStatus", () => {
+  it("reports a partly published post that is waiting for its retry time as scheduled", async () => {
+    const t = Date.now();
+    env.DB.sqlite.exec(`
+      INSERT INTO posts (id, status, scheduled_at, created_at, updated_at) VALUES ('p', 'scheduled', ${t + HOUR}, ${t}, ${t});
+      INSERT INTO deliveries (id, post_id, account_id, platform, status, updated_at, published_at) VALUES ('d1', 'p', 'a1', 'x', 'published', ${t}, ${t});
+      INSERT INTO deliveries (id, post_id, account_id, platform, status, updated_at) VALUES ('d2', 'p', 'a2', 'x', 'pending', ${t});
+    `);
+    expect(await refreshPostStatus(env, "p")).toBe("scheduled");
+    env.DB.sqlite.exec(`UPDATE deliveries SET status = 'running' WHERE id = 'd2'`);
+    expect(await refreshPostStatus(env, "p")).toBe("publishing");
+  });
+});
+
+describe("disconnectAccount", () => {
+  it("fails the account's open deliveries, cancels their alarms and re-rolls the posts", async () => {
+    const a1 = await account("x", "u1");
+    const a2 = await account("bluesky", "u2");
+    const solo = await createPost(env, { text: "solo", mediaIds: [], accountIds: [a1], scheduledAt: Date.now() + HOUR });
+    const both = await createPost(env, { text: "both", mediaIds: [], accountIds: [a1, a2], scheduledAt: Date.now() + HOUR });
+    const draft = await createPost(env, { text: "d", mediaIds: [], accountIds: [a1, a2], scheduledAt: null, draft: true });
+    expect(await disconnectAccount(env, a1)).toBe(true);
+    expect(alarmAt(solo.deliveries[0].id)).toBeNull();
+    expect(post(solo.id).status).toBe("failed");
+    expect(deliveries(solo.id)[0]).toMatchObject({ status: "failed", error: "Account disconnected" });
+    expect(post(both.id).status).toBe("scheduled");
+    // A draft simply loses that target.
+    expect(deliveries(draft.id).map((d) => d.account_id)).toEqual([a2]);
+    expect(post(draft.id).status).toBe("draft");
+    // The other account's delivery still runs and the post ends partial.
+    await obj(both.deliveries.find((d) => d.accountId === a2)!.id).alarm();
+    expect(post(both.id).status).toBe("partial");
+    expect(await disconnectAccount(env, a1)).toBe(false);
+  });
+});
+
+describe("D1's 100 bound-parameter cap", () => {
+  it("loads deliveries and media for more than 100 posts (the dashboard lists 200)", async () => {
+    const t = Date.now();
+    const ins = env.DB.sqlite.prepare("INSERT INTO posts (id, media_ids, status, created_at, updated_at) VALUES (?, ?, 'draft', ?, ?)");
+    const insM = env.DB.sqlite.prepare("INSERT INTO media (id, r2_key, filename, mime, size, created_at) VALUES (?, 'k', 'f', 'image/png', 1, ?)");
+    const insD = env.DB.sqlite.prepare("INSERT INTO deliveries (id, post_id, account_id, platform, status, updated_at) VALUES (?, ?, 'a', 'x', 'pending', ?)");
+    for (let i = 0; i < 150; i++) {
+      ins.run(`p${i}`, JSON.stringify([`m${i}`]), t + i, t);
+      insM.run(`m${i}`, t);
+      insD.run(`d${i}`, `p${i}`, t);
+    }
+    const { rows, total } = await listPosts(env, { limit: 200 });
+    expect(total).toBe(150);
+    const dtos = await postDTOs(env, rows, "https://h.test");
+    expect(dtos).toHaveLength(150);
+    expect(dtos.every((d) => d.deliveries.length === 1 && d.media.length === 1)).toBe(true);
+    expect((await deliveriesFor(env, rows.map((r) => r.id))).length).toBe(150);
+    const mediaIds = rows.map((r) => (JSON.parse(r.media_ids) as string[])[0]);
+    expect((await getMediaRows(env, mediaIds)).map((m) => m.id)).toEqual(mediaIds);
+  });
+
+  it("rejects a status filter with too many or unknown values instead of erroring", async () => {
+    const many = Array.from({ length: 150 }, (_, i) => `s${i}`).join(",");
+    await expect(listPosts(env, { status: many })).resolves.toEqual({ rows: [], total: 0 });
+    await expect(listPosts(env, { status: "draft,published" })).resolves.toMatchObject({ total: 0 });
+  });
+
+  it("answers a post with too many accounts with a user error", async () => {
+    const ids = Array.from({ length: 101 }, (_, i) => `acc${i}`);
+    await expect(validatePost(env, { text: "t", mediaIds: [], accountIds: ids, scheduledAt: null })).rejects.toThrow(/account/);
+  });
+});
+
+describe("deletePost", () => {
+  it("cancels armed alarms and removes everything", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    expect(await deletePost(env, p.id)).toBe(true);
+    expect(alarmAt(p.deliveries[0].id)).toBeNull();
+    expect(await getPostRow(env, p.id)).toBeNull();
+    expect(env.DB.rows("SELECT * FROM deliveries")).toHaveLength(0);
+  });
+});
+
+describe("scheduling failures", () => {
+  it("a delivery whose alarm can't be armed is marked failed, not left pending forever", async () => {
+    const acc = await account();
+    // Arming any delivery fails (the Durable Object is unreachable).
+    const get = env.DELIVERY.get.bind(env.DELIVERY);
+    env.DELIVERY.get = () => {
+      throw new Error("DO unavailable");
+    };
+    const p = await createPost(env, { text: "t", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR });
+    env.DELIVERY.get = get;
+    expect(p.status).toBe("failed");
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "failed" });
+    expect(deliveries(p.id)[0].error).toMatch(/Retry/);
+  });
+});
+
+describe("refreshAccountTokens", () => {
+  it("publishes with refreshed tokens even if saving them fails", async () => {
+    const acc = await account("x", "u1", { accessToken: "old", refreshToken: "r0", expiresAt: Date.now() - 1000 });
+    fake.refresh.mockResolvedValue({ accessToken: "new", refreshToken: "r1", expiresAt: Date.now() + HOUR });
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    env.DB.failNext = /^UPDATE accounts SET tokens_enc/;
+    await obj(p.deliveries[0].id).alarm();
+    expect(fake.publish.mock.calls[0][0].account.tokens.accessToken).toBe("new");
+    expect(post(p.id).status).toBe("published");
+  });
+});

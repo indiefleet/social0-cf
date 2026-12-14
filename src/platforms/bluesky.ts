@@ -11,11 +11,28 @@ import {
 
 const DEFAULT_SERVICE = "https://bsky.social";
 const VIDEO_SERVICE = "https://video.bsky.app";
+const POST_NSID = "app.bsky.feed.post";
+/** app.bsky.feed.post text: maxGraphemes 300, maxLength 3000 (UTF-8 bytes). */
 const MAX_GRAPHEMES = 300;
-const MAX_IMAGE_BYTES = 1_000_000;
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_TEXT_BYTES = 3000;
+/** app.bsky.embed.images#image maxSize. */
+const MAX_IMAGE_BYTES = 2_000_000;
+/** app.bsky.embed.video maxSize. */
+const MAX_VIDEO_BYTES = 300_000_000;
+/** app.bsky.richtext.facet#tag: maxGraphemes 64, maxLength 640 bytes. */
+const MAX_TAG_GRAPHEMES = 64;
+const MAX_TAG_BYTES = 640;
 const MAX_VIDEO_POLLS = 100;
 const MAX_MENTIONS = 10;
+/**
+ * The video service keeps the service token and uses it to upload the processed
+ * blob to the PDS, so it must outlive processing (docs recommend 30 minutes; the
+ * lexicon default is 60 s).
+ */
+const SERVICE_AUTH_TTL_S = 30 * 60;
+/** createRecord attempts whose outcome we could not confirm before giving up. */
+const MAX_CREATE_ATTEMPTS = 3;
+const VERIFY_DELAY_MS = 15_000;
 
 /** Thrown when the PDS says the session JWT is dead, so publish can mint a new one and retry once. */
 class SessionExpired extends PlatformError {}
@@ -62,7 +79,7 @@ export function findSpans(text: string): Span[] {
     const tag = m[2].replace(/\p{P}+$/u, "");
     const start = m.index! + m[1].length;
     const end = start + 1 + tag.length;
-    if (tag && graphemeLength(tag) <= 64 && !overlaps(start, end)) spans.push({ start, end, kind: "tag", value: tag });
+    if (tag && graphemeLength(tag) <= MAX_TAG_GRAPHEMES && byteLen(tag) <= MAX_TAG_BYTES && !overlaps(start, end)) spans.push({ start, end, kind: "tag", value: tag });
   }
   return spans.sort((a, b) => a.start - b.start);
 }
@@ -91,6 +108,28 @@ export async function buildFacets(
     facets.push({ index: { byteStart, byteEnd: byteStart + byteLen(text.slice(s.start, s.end)) }, features: [feature] });
   }
   return facets;
+}
+
+// ---------- record keys ----------
+
+const TID_ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
+
+/**
+ * A record key in atproto TID syntax: 64 bits (top bit 0, 53 bits of microseconds
+ * since the epoch, 10-bit random clock id) as 13 base32-sortable characters.
+ * Choosing the rkey ourselves makes createRecord idempotent: a repo holds at most
+ * one record per key, so a retried create can never produce a second post.
+ */
+export function newTid(nowMs = Date.now()): string {
+  const [subMs, clock] = crypto.getRandomValues(new Uint16Array(2));
+  const micros = (BigInt(Math.floor(nowMs)) * 1000n + BigInt(subMs % 1000)) & ((1n << 53n) - 1n);
+  let v = (micros << 10n) | BigInt(clock & 0x3ff);
+  let out = "";
+  for (let i = 0; i < 13; i++) {
+    out = TID_ALPHABET[Number(v & 31n)] + out;
+    v >>= 5n;
+  }
+  return out;
 }
 
 // ---------- http + session ----------
@@ -188,7 +227,7 @@ async function ensureSession(ctx: PlatformCtx, force: boolean) {
 async function uploadImage(base: string, jwt: string, m: PublishInputMedia, n: number): Promise<unknown> {
   if (m.size > MAX_IMAGE_BYTES) {
     throw new PlatformError(
-      `Image ${n} is ${(m.size / 1000).toFixed(0)} KB; Bluesky accepts at most 1 MB per image. Resize or compress it and try again.`,
+      `Image ${n} is ${(m.size / 1000).toFixed(0)} KB; Bluesky accepts at most ${MAX_IMAGE_BYTES / 1_000_000} MB per image. Resize or compress it and try again.`,
     );
   }
   const { res, data } = await call(`${base}/xrpc/com.atproto.repo.uploadBlob`, {
@@ -230,11 +269,15 @@ const VIDEO_ERRORS: Record<string, string> = {
 /** Start the video-service upload; returns the job to poll. Uses one streamed request, no buffering. */
 async function startVideo(base: string, jwt: string, did: string, m: PublishInputMedia): Promise<{ jobId: string; blob?: unknown }> {
   if (m.size > MAX_VIDEO_BYTES) {
-    throw new PlatformError(`Video is ${(m.size / 1024 / 1024).toFixed(1)} MB; Bluesky accepts at most 100 MB.`);
+    throw new PlatformError(`Video is ${(m.size / 1_000_000).toFixed(1)} MB; Bluesky accepts at most ${MAX_VIDEO_BYTES / 1_000_000} MB.`);
   }
   const pds = await resolvePds(did);
   if (!pds) throw new PlatformError("Could not resolve your Bluesky account's server for video upload.", true);
-  const q = new URLSearchParams({ aud: pds.did, lxm: "com.atproto.repo.uploadBlob" });
+  const q = new URLSearchParams({
+    aud: pds.did,
+    lxm: "com.atproto.repo.uploadBlob",
+    exp: String(Math.floor(Date.now() / 1000) + SERVICE_AUTH_TTL_S),
+  });
   const sa = await call(`${base}/xrpc/com.atproto.server.getServiceAuth?${q}`, { headers: auth(jwt) });
   if (!sa.res.ok || !sa.data.token) throw bskyError(sa.res.status, sa.data, "Bluesky video service auth failed");
 
@@ -248,14 +291,14 @@ async function startVideo(base: string, jwt: string, did: string, m: PublishInpu
       duplex: "half",
     } as RequestInit,
   );
-  // 409 already_exists still carries the job (and blob once it completed).
-  if (!res.ok && data.error !== "already_exists") {
+  const status = (data.jobStatus ?? data) as Json;
+  // 409 already_exists still carries the job (and the blob once processed): use it whenever present.
+  if (!res.ok && data.error !== "already_exists" && !status.blob) {
     throw new PlatformError(
       VIDEO_ERRORS[data.error] ?? `Bluesky video upload failed: ${data.message ?? data.error ?? res.status}`,
       res.status === 429 || res.status >= 500,
     );
   }
-  const status = data.jobStatus ?? data;
   const jobId = status.jobId ?? data.jobId;
   if (!jobId && !status.blob) throw new PlatformError("Bluesky did not return a video job.", true);
   return { jobId, blob: status.blob };
@@ -270,7 +313,9 @@ async function pollVideo(jobId: string): Promise<{ done: true; blob: unknown } |
     if (res.status === 429 || res.status >= 500) return { done: false };
     throw new PlatformError(`Bluesky video status check failed: ${data.message ?? data.error ?? res.status}`);
   }
-  const js = data.jobStatus ?? data;
+  const js = (data.jobStatus ?? data) as Json;
+  // A job for a video the service already processed reports already_exists but still carries its blob.
+  if (js.blob) return { done: true, blob: js.blob };
   if (js.state === "JOB_STATE_COMPLETED") {
     if (!js.blob) throw new PlatformError("Bluesky finished the video but returned no blob. Try again.", true);
     return { done: true, blob: js.blob };
@@ -281,10 +326,87 @@ async function pollVideo(jobId: string): Promise<{ done: true; blob: unknown } |
   return { done: false };
 }
 
+// ---------- create the post (idempotent) ----------
+
+/** A post whose createRecord outcome is not yet confirmed. Kept in wait state so the retry sends the same rkey and record. */
+type PendingPost = { rkey: string; record: Record<string, unknown>; tries: number };
+
+type Session = { jwt: string; did: string; base: string };
+
+/** One createRecord. Returns the uri, or null when the outcome is unknown (5xx, network error, malformed 2xx). */
+async function createPost(s: Session, p: PendingPost): Promise<string | null> {
+  let r: { res: Response; data: Json };
+  try {
+    r = await call(`${s.base}/xrpc/com.atproto.repo.createRecord`, {
+      method: "POST",
+      headers: { ...auth(s.jwt), "content-type": "application/json" },
+      body: JSON.stringify({ repo: s.did, collection: POST_NSID, rkey: p.rkey, record: p.record }),
+    });
+  } catch {
+    return null;
+  }
+  if (r.res.ok && typeof r.data.uri === "string") return r.data.uri;
+  if (r.res.ok || r.res.status >= 500) return null;
+  throw bskyError(r.res.status, r.data, "Bluesky post failed");
+}
+
+/** Look the post up by rkey: its uri if it exists, null if the PDS says it does not, undefined if we can't tell. */
+async function findPost(s: Session, rkey: string): Promise<string | null | undefined> {
+  const q = new URLSearchParams({ repo: s.did, collection: POST_NSID, rkey });
+  try {
+    const { res, data } = await call(`${s.base}/xrpc/com.atproto.repo.getRecord?${q}`);
+    if (res.ok && typeof data.uri === "string") return data.uri;
+    if (data.error === "RecordNotFound") return null;
+  } catch {
+    // Network failure: unknown.
+  }
+  return undefined;
+}
+
+/**
+ * Create the post exactly once. When a create's outcome is unknown, wait and check
+ * for the record by its rkey before sending it again; never hand an unconfirmed
+ * create back to the runner as a retryable error (that retry would mint a new rkey).
+ */
+async function publishRecord(ctx: PlatformCtx, s: Session, p: PendingPost): Promise<StepResult> {
+  const done = (uri: string): StepResult => {
+    const rkey = uri.split("/").pop();
+    return { kind: "done", platformPostId: uri, url: rkey ? `https://bsky.app/profile/${ctx.account.username || s.did}/post/${rkey}` : null };
+  };
+
+  let uri: string | null = null;
+  const existing = p.tries > 0 ? await findPost(s, p.rkey) : null;
+  if (existing) return done(existing);
+  if (existing === null) {
+    try {
+      uri = await createPost(s, p);
+    } catch (e) {
+      // A rejected re-send may mean the earlier attempt landed in the meantime.
+      if (p.tries > 0 && !(e instanceof SessionExpired)) {
+        const again = await findPost(s, p.rkey);
+        if (again) return done(again);
+      }
+      throw e;
+    }
+    if (uri) return done(uri);
+  }
+
+  const tries = p.tries + 1;
+  if (tries >= MAX_CREATE_ATTEMPTS) {
+    throw new PlatformError(
+      "Bluesky did not confirm whether the post was created. Check your profile before retrying, so it isn't posted twice.",
+    );
+  }
+  return { kind: "wait", afterMs: VERIFY_DELAY_MS * tries, state: { post: { ...p, tries } } };
+}
+
 // ---------- publish ----------
 
 async function run(ctx: PlatformCtx, input: PublishInput, force: boolean): Promise<StepResult> {
-  const { jwt, did, base } = await ensureSession(ctx, force);
+  const session = await ensureSession(ctx, force);
+  const { jwt, did, base } = session;
+  const pending = (input.state as { post?: PendingPost }).post;
+  if (pending) return publishRecord(ctx, session, pending);
   const wait = (afterMs: number, state: Record<string, unknown>): StepResult => ({ kind: "wait", afterMs, state });
 
   const images = input.media.filter((m) => m.mime.startsWith("image/"));
@@ -293,6 +415,9 @@ async function run(ctx: PlatformCtx, input: PublishInput, force: boolean): Promi
   if (videos.length && images.length) throw new PlatformError("Bluesky cannot mix a video with images in one post.");
   if (images.length > 4) throw new PlatformError("Bluesky allows at most 4 images per post.");
   if (graphemeLength(input.text) > MAX_GRAPHEMES) throw new PlatformError(`Bluesky posts are limited to ${MAX_GRAPHEMES} characters.`);
+  if (byteLen(input.text) > MAX_TEXT_BYTES) {
+    throw new PlatformError(`This post is ${byteLen(input.text)} bytes; Bluesky limits post text to ${MAX_TEXT_BYTES} bytes. Shorten it (emoji take several bytes each).`);
+  }
 
   let embed: Record<string, unknown> | undefined;
   if (videos.length) {
@@ -322,18 +447,11 @@ async function run(ctx: PlatformCtx, input: PublishInput, force: boolean): Promi
     const { res, data } = await call(`${base}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`);
     return res.ok && typeof data.did === "string" ? data.did : null;
   });
-  const record: Record<string, unknown> = { $type: "app.bsky.feed.post", text: input.text, createdAt: new Date().toISOString() };
+  const record: Record<string, unknown> = { $type: POST_NSID, text: input.text, createdAt: new Date().toISOString() };
   if (facets.length) record.facets = facets;
   if (embed) record.embed = embed;
 
-  const { res, data } = await call(`${base}/xrpc/com.atproto.repo.createRecord`, {
-    method: "POST",
-    headers: { ...auth(jwt), "content-type": "application/json" },
-    body: JSON.stringify({ repo: did, collection: "app.bsky.feed.post", record }),
-  });
-  if (!res.ok || !data.uri) throw bskyError(res.status, data, "Bluesky post failed");
-  const rkey = String(data.uri).split("/").pop();
-  return { kind: "done", platformPostId: data.uri, url: rkey ? `https://bsky.app/profile/${ctx.account.username || did}/post/${rkey}` : null };
+  return publishRecord(ctx, session, { rkey: newTid(), record, tries: 0 });
 }
 
 export const bluesky: Platform = {

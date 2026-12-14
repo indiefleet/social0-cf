@@ -11,21 +11,50 @@ import {
   refreshPostStatus,
   saveAccountTokens,
   type DeliveryRow,
+  type PostRow,
 } from "../lib/store";
 import { getPlatform } from "../platforms";
-import { PlatformError, type StepResult } from "../platforms/types";
+import { PlatformError, type StepResult, type Tokens } from "../platforms/types";
 
 /** Backoff for retryable failures: 1 min, 5 min, 20 min. A 4th failure is final. */
 export const RETRY_DELAYS = [60_000, 5 * 60_000, 20 * 60_000];
 /** Guard against a platform that keeps answering "wait" forever (e.g. a stuck video). */
 const MAX_STEPS = 240;
+/**
+ * When a step throws (D1 or another binding is unavailable) the alarm re-arms itself with
+ * this backoff (30 s doubling to 30 min) instead of relying on the runtime's few quick retries.
+ */
+const INFRA_RETRY_BASE_MS = 30_000;
+export const INFRA_RETRY_MAX_MS = 30 * 60_000;
+/** Consecutive failed steps (about 5 hours of retrying) before the delivery is marked failed. */
+export const MAX_INFRA_FAILURES = 16;
+/** Tokens this close to expiry are refreshed before publishing. */
+const REFRESH_MARGIN_MS = 5 * 60_000;
+
+/**
+ * A step's outcome, saved in the Durable Object's own storage before it is written to D1.
+ * If writing it to D1 fails, the next alarm records the saved outcome instead of calling
+ * the platform again: a post the platform already accepted is never sent twice.
+ */
+export type StepOutcome = { result: StepResult; attempts: number; at: number };
+export type StepJournal = {
+  load(): Promise<StepOutcome | undefined>;
+  save(o: StepOutcome): Promise<void>;
+  clear(): Promise<void>;
+};
+const NO_JOURNAL: StepJournal = { load: async () => undefined, save: async () => {}, clear: async () => {} };
+
+export type RefreshOutcome = { ok: true; tokens: Tokens } | { ok: false; message: string; retryable: boolean; reconnect: boolean };
 
 /**
  * One Durable Object per delivery (post x account). Its alarm is the schedule:
  * durable, no cron needed, and each run gets the DO's 30 s CPU budget.
+ * Objects named `account:<id>` serialize that account's token refreshes.
  */
 export class Delivery extends DurableObject<Env> {
   async schedule(deliveryId: string, runAt: number): Promise<void> {
+    // Start clean: no step count, saved outcome or failure count from an earlier run.
+    await this.ctx.storage.deleteAll();
     await this.ctx.storage.put("id", deliveryId);
     await this.ctx.storage.put("steps", 0);
     await this.ctx.storage.setAlarm(Math.max(runAt, Date.now()));
@@ -41,9 +70,52 @@ export class Delivery extends DurableObject<Env> {
     if (!id) return;
     const steps = ((await this.ctx.storage.get<number>("steps")) ?? 0) + 1;
     await this.ctx.storage.put("steps", steps);
-    const next = await runDelivery(this.env, id, steps);
-    if (next != null) await this.ctx.storage.setAlarm(Date.now() + next);
+    let next: number | null;
+    try {
+      next = await runDelivery(this.env, id, steps, this.journal());
+      if (await this.ctx.storage.get("failures")) await this.ctx.storage.delete("failures");
+    } catch (e) {
+      // Never throw from here: the runtime would retry the alarm a few times within
+      // seconds and then drop it, leaving the post in "publishing" for good.
+      next = await this.afterFailedStep(id, e);
+    }
+    // Cancelled while this step ran (post deleted or edited): don't re-arm.
+    if (next != null && (await this.ctx.storage.get<string>("id")) === id) await this.ctx.storage.setAlarm(Date.now() + next);
   }
+
+  /** Refresh an account's tokens, one caller at a time (rotating refresh tokens work only once). */
+  async refreshAccount(accountId: string): Promise<RefreshOutcome> {
+    return this.ctx.blockConcurrencyWhile(() => refreshAccountTokens(this.env, accountId));
+  }
+
+  private async afterFailedStep(id: string, e: unknown): Promise<number | null> {
+    const failures = ((await this.ctx.storage.get<number>("failures")) ?? 0) + 1;
+    await this.ctx.storage.put("failures", failures);
+    console.error(`Delivery ${id}: step failed (${failures}/${MAX_INFRA_FAILURES}): ${msg(e)}`);
+    if (failures < MAX_INFRA_FAILURES) return infraRetryDelay(failures);
+    // A saved outcome means the platform already answered: keep trying to record it, never mark it failed.
+    if (await this.ctx.storage.get("outcome")) return INFRA_RETRY_MAX_MS;
+    try {
+      await abandonDelivery(this.env, id, "Couldn't reach the database to publish this. Use Retry.");
+      return null;
+    } catch (e2) {
+      console.error(`Delivery ${id}: couldn't mark it failed: ${msg(e2)}`);
+      return INFRA_RETRY_MAX_MS;
+    }
+  }
+
+  private journal(): StepJournal {
+    const s = this.ctx.storage;
+    return {
+      load: () => s.get<StepOutcome>("outcome"),
+      save: (o) => s.put("outcome", o),
+      clear: async () => void (await s.delete("outcome")),
+    };
+  }
+}
+
+export function infraRetryDelay(failures: number): number {
+  return Math.min(INFRA_RETRY_BASE_MS * 2 ** (failures - 1), INFRA_RETRY_MAX_MS);
 }
 
 export function deliveryStub(env: Env, deliveryId: string) {
@@ -58,26 +130,71 @@ export async function cancelDelivery(env: Env, deliveryId: string) {
   await deliveryStub(env, deliveryId).cancel();
 }
 
+const expiresSoon = (t: Tokens) => !!t.expiresAt && t.expiresAt < Date.now() + REFRESH_MARGIN_MS;
+
+/**
+ * Refresh an account's tokens if they are about to expire, and save them. Runs inside the
+ * account's Durable Object, so concurrent deliveries for one account refresh once: the
+ * second caller finds the fresh tokens already saved.
+ */
+export async function refreshAccountTokens(env: Env, accountId: string): Promise<RefreshOutcome> {
+  const account = await getAccount(env, accountId);
+  if (!account) return { ok: false, message: "This account was disconnected.", retryable: false, reconnect: false };
+  const platform = getPlatform(account.platform);
+  if (!platform?.refresh || !expiresSoon(account.tokens)) return { ok: true, tokens: account.tokens };
+  let tokens: Tokens;
+  try {
+    const app = (await getAppCreds(env, account.platform)) ?? {};
+    tokens = await platform.refresh({ app, tokens: account.tokens, account });
+  } catch (e) {
+    // Keep the publisher's verdict (e.g. a 5xx is worth retrying); anything else means the login is gone.
+    const retryable = e instanceof PlatformError ? e.retryable : false;
+    const reconnect = e instanceof PlatformError ? e.reconnect : true;
+    const message = `Couldn't refresh the ${platform.name} login: ${msg(e)}${reconnect ? ". Reconnect the account." : ""}`;
+    return { ok: false, message, retryable, reconnect };
+  }
+  try {
+    await saveAccountTokens(env, account.id, tokens);
+  } catch (e) {
+    // The old refresh token may already be spent: still publish with the new tokens rather than lose this post too.
+    console.error(`Couldn't save refreshed ${platform.name} tokens for account ${account.id}: ${msg(e)}`);
+  }
+  return { ok: true, tokens };
+}
+
 /** Runs one step. Returns ms until the next step, or null when the delivery is finished. */
-export async function runDelivery(env: Env, deliveryId: string, steps = 1): Promise<number | null> {
+export async function runDelivery(env: Env, deliveryId: string, steps = 1, journal: StepJournal = NO_JOURNAL): Promise<number | null> {
   const d = await env.DB.prepare("SELECT * FROM deliveries WHERE id = ?").bind(deliveryId).first<DeliveryRow>();
-  if (!d || d.status === "published" || d.status === "failed") return null;
+  if (!d || d.status === "published" || d.status === "failed") {
+    await journal.clear();
+    return null;
+  }
   const post = await getPostRow(env, d.post_id);
   if (!post || post.status === "draft") return null;
 
-  const finish = async (patch: Partial<DeliveryRow>) => {
-    const sets = Object.keys(patch).map((k) => `${k} = ?`);
-    await env.DB.prepare(`UPDATE deliveries SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`)
-      .bind(...Object.values(patch), Date.now(), d.id)
-      .run();
-  };
-
-  if (d.status === "pending") {
-    await finish({ status: "running" });
-    await refreshPostStatus(env, post.id);
+  let outcome = await journal.load();
+  if (!outcome) {
+    if (d.status === "pending") {
+      // Claim it. No row changed means it was deleted, edited or re-armed since we read it.
+      const claimed = await env.DB.prepare("UPDATE deliveries SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'")
+        .bind(Date.now(), d.id)
+        .run();
+      if (!claimed.meta.changes) return null;
+      await refreshPostStatus(env, post.id);
+    }
+    let result = await attempt(env, d, post);
+    if (result.kind === "wait" && steps >= MAX_STEPS)
+      result = { kind: "error", message: "The platform kept processing for too long. Try again later.", retryable: false };
+    outcome = { result, attempts: d.attempts + (result.kind === "error" ? 1 : 0), at: Date.now() };
+    await journal.save(outcome);
   }
+  const next = await record(env, d, outcome);
+  await journal.clear();
+  return next;
+}
 
-  let result: StepResult;
+/** Call the platform. Never throws: every failure becomes an error step. */
+async function attempt(env: Env, d: DeliveryRow, post: PostRow): Promise<StepResult> {
   try {
     const platform = getPlatform(d.platform);
     if (!platform) throw new PlatformError(`Unknown platform ${d.platform}`);
@@ -85,20 +202,17 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1): Prom
     if (!account) throw new PlatformError("This account was disconnected.");
     const app = (await getAppCreds(env, d.platform)) ?? {};
 
-    if (platform.refresh && account.tokens.expiresAt && account.tokens.expiresAt < Date.now() + 5 * 60_000) {
-      try {
-        account.tokens = await platform.refresh({ app, tokens: account.tokens, account });
-        await saveAccountTokens(env, account.id, account.tokens);
-      } catch (e) {
-        throw new PlatformError(`Couldn't refresh the ${platform.name} login: ${msg(e)}. Reconnect the account.`, false, true);
-      }
+    if (platform.refresh && expiresSoon(account.tokens)) {
+      const r = await deliveryStub(env, `account:${account.id}`).refreshAccount(account.id);
+      if (!r.ok) throw new PlatformError(r.message, r.retryable, r.reconnect);
+      account.tokens = r.tokens;
     }
 
     const mediaIds = JSON.parse(post.media_ids) as string[];
     const media = await mediaRefs(env, await getMediaRows(env, mediaIds));
     const options = (JSON.parse(post.options || "{}") as Record<string, unknown>)[d.platform] as Record<string, unknown> | undefined;
 
-    result = await platform.publish(
+    return await platform.publish(
       {
         env,
         app,
@@ -111,14 +225,20 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1): Prom
       { text: post.text, media, options: options ?? {}, state: JSON.parse(d.state || "{}") },
     );
   } catch (e) {
-    result =
-      e instanceof PlatformError
-        ? { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect }
-        : { kind: "error", message: msg(e), retryable: true };
+    return e instanceof PlatformError
+      ? { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect }
+      : { kind: "error", message: msg(e), retryable: true };
   }
+}
 
-  if (result.kind === "wait" && steps >= MAX_STEPS)
-    result = { kind: "error", message: "The platform kept processing for too long. Try again later.", retryable: false };
+/** Write a step's outcome to D1. Safe to repeat with the same outcome. */
+async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOutcome): Promise<number | null> {
+  const finish = async (patch: Partial<DeliveryRow>) => {
+    const sets = Object.keys(patch).map((k) => `${k} = ?`);
+    await env.DB.prepare(`UPDATE deliveries SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`)
+      .bind(...Object.values(patch), Date.now(), d.id)
+      .run();
+  };
 
   switch (result.kind) {
     case "done":
@@ -128,16 +248,15 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1): Prom
         url: result.url,
         error: null,
         state: "{}",
-        published_at: Date.now(),
+        published_at: at,
       });
-      await addEvent(env, post.id, "published", `${d.platform}: ${result.url ?? result.platformPostId}`, d.id);
-      await refreshPostStatus(env, post.id);
+      await refreshPostStatus(env, d.post_id);
+      await addEvent(env, d.post_id, "published", `${d.platform}: ${result.url ?? result.platformPostId}`, d.id);
       return null;
     case "wait":
       await finish({ state: JSON.stringify(result.state) });
       return Math.max(1000, result.afterMs);
     case "error": {
-      const attempts = d.attempts + 1;
       if (result.reconnect) await markReconnect(env, d.account_id);
       const retry = result.retryable && attempts <= RETRY_DELAYS.length;
       await finish({
@@ -146,14 +265,23 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1): Prom
         state: "{}",
         status: retry ? "running" : "failed",
       });
-      await addEvent(env, post.id, retry ? "retry" : "failed", `${d.platform}: ${result.message}`, d.id);
-      if (!retry) {
-        await refreshPostStatus(env, post.id);
-        return null;
-      }
-      return RETRY_DELAYS[attempts - 1];
+      if (!retry) await refreshPostStatus(env, d.post_id);
+      await addEvent(env, d.post_id, retry ? "retry" : "failed", `${d.platform}: ${result.message}`, d.id);
+      return retry ? RETRY_DELAYS[attempts - 1] : null;
     }
   }
+}
+
+/** Give up on a delivery that couldn't run at all, so its post doesn't wait forever. */
+export async function abandonDelivery(env: Env, deliveryId: string, message: string): Promise<void> {
+  const d = await env.DB.prepare(
+    "UPDATE deliveries SET status = 'failed', error = ?, state = '{}', updated_at = ? WHERE id = ? AND status IN ('pending', 'running') RETURNING post_id, platform",
+  )
+    .bind(message, Date.now(), deliveryId)
+    .first<{ post_id: string; platform: string }>();
+  if (!d) return;
+  await refreshPostStatus(env, d.post_id);
+  await addEvent(env, d.post_id, "failed", `${d.platform}: ${message}`, deliveryId);
 }
 
 function msg(e: unknown): string {
