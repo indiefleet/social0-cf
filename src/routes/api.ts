@@ -1,9 +1,8 @@
 import { Hono } from "hono";
 import type { Env } from "../env";
-import { checkPassword, clearCookie, createApiKey, loginBlocked, noteLoginFailure, sessionCookie, verifySession } from "../lib/auth";
-import { disconnectAccount } from "../lib/accounts";
+import { checkPassword, clearCookie, createApiKey, loginSucceeded, sessionCookie, takeLoginAttempt, verifySession } from "../lib/auth";
 import { checkUpload, storeUpload } from "../lib/media";
-import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { createPost, deletePost, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
 import {
   accountDTO,
   deleteSetting,
@@ -29,13 +28,14 @@ const err = (message: string, status = 400) => Response.json({ error: message },
 
 api.post("/login", async (c) => {
   const ip = c.req.header("cf-connecting-ip") ?? "local";
-  if (loginBlocked(ip)) return err("Too many attempts. Try again in 15 minutes.", 429);
+  // Counted before the password check, so parallel guesses can't outrun the limit.
+  if (!takeLoginAttempt(ip)) return err("Too many attempts. Try again in 15 minutes.", 429);
   const { password } = await c.req.json<{ password?: string }>().catch(() => ({ password: "" }));
   if (!(await checkPassword(c.env, password ?? ""))) {
-    noteLoginFailure(ip);
     await new Promise((r) => setTimeout(r, 500));
     return err("Wrong password.", 401);
   }
+  loginSucceeded(ip);
   return new Response(null, { status: 204, headers: { "set-cookie": await sessionCookie(c.env) } });
 });
 

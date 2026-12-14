@@ -6,6 +6,24 @@ import { signedMediaUrl } from "./media";
 
 const now = () => Date.now();
 
+/** D1 rejects a statement with more than 100 bound parameters. */
+export const D1_MAX_PARAMS = 100;
+
+/**
+ * `SELECT ... WHERE col IN (...)` for any number of values: one statement per
+ * 100 values, sent as a single batch. `sql` gets the placeholder list.
+ */
+export async function selectIn<T>(env: Env, sql: (placeholders: string) => string, values: string[]): Promise<T[]> {
+  if (!values.length) return [];
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < values.length; i += D1_MAX_PARAMS) {
+    const chunk = values.slice(i, i + D1_MAX_PARAMS);
+    stmts.push(env.DB.prepare(sql(chunk.map(() => "?").join(","))).bind(...chunk));
+  }
+  const results = stmts.length === 1 ? [await stmts[0].all<T>()] : await env.DB.batch<T>(stmts);
+  return results.flatMap((r) => r.results);
+}
+
 // ---------- settings ----------
 
 export async function getSetting(env: Env, key: string): Promise<string | null> {
@@ -134,11 +152,8 @@ export async function markReconnect(env: Env, id: string): Promise<void> {
 type MediaRow = { id: string; r2_key: string; filename: string; mime: string; size: number; created_at: number };
 
 export async function getMediaRows(env: Env, ids: string[]): Promise<MediaRow[]> {
-  if (!ids.length) return [];
-  const r = await env.DB.prepare(`SELECT * FROM media WHERE id IN (${ids.map(() => "?").join(",")})`)
-    .bind(...ids)
-    .all<MediaRow>();
-  const byId = new Map(r.results.map((m) => [m.id, m]));
+  const rows = await selectIn<MediaRow>(env, (q) => `SELECT * FROM media WHERE id IN (${q})`, [...new Set(ids)]);
+  const byId = new Map(rows.map((m) => [m.id, m]));
   return ids.map((id) => byId.get(id)).filter((m): m is MediaRow => !!m);
 }
 
@@ -182,11 +197,7 @@ export async function getPostRow(env: Env, id: string): Promise<PostRow | null> 
 }
 
 export async function deliveriesFor(env: Env, postIds: string[]): Promise<DeliveryRow[]> {
-  if (!postIds.length) return [];
-  const r = await env.DB.prepare(`SELECT * FROM deliveries WHERE post_id IN (${postIds.map(() => "?").join(",")})`)
-    .bind(...postIds)
-    .all<DeliveryRow>();
-  return r.results;
+  return selectIn<DeliveryRow>(env, (q) => `SELECT * FROM deliveries WHERE post_id IN (${q})`, [...new Set(postIds)]);
 }
 
 export async function postDTOs(env: Env, rows: PostRow[], base?: string): Promise<PostDTO[]> {
@@ -237,8 +248,9 @@ export async function refreshPostStatus(env: Env, postId: string): Promise<PostS
   if (!post || post.status === "draft") return post?.status ?? "failed";
   const dels = await deliveriesFor(env, [postId]);
   let status = rollupStatus(dels.map((d) => d.status));
-  // Not due yet: still scheduled, not publishing.
-  if (status === "publishing" && post.scheduled_at && post.scheduled_at > now() && dels.every((d) => d.status === "pending"))
+  // Not due yet and nothing in flight: still scheduled, not publishing. Finished deliveries don't
+  // count, so a partly published post waiting for its rescheduled retry reads as scheduled.
+  if (status === "publishing" && post.scheduled_at && post.scheduled_at > now() && !dels.some((d) => d.status === "running"))
     status = "scheduled";
   const publishedAt = status === "published" || status === "partial" ? Math.max(...dels.map((d) => d.published_at ?? 0)) || now() : null;
   await env.DB.prepare("UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ?")

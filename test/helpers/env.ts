@@ -3,7 +3,7 @@
  * schema, R2 as a Map. Durable Objects are mocked per test file with
  * vi.mock("../src/scheduler/delivery").
  */
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { SCHEMA } from "../../src/db/schema";
 import type { Env } from "../../src/env";
 
@@ -16,10 +16,10 @@ class Statement {
   constructor(
     private readonly db: DatabaseSync,
     private readonly sql: string,
-    private readonly args: unknown[] = [],
+    private readonly args: SQLInputValue[] = [],
   ) {}
   bind(...args: unknown[]) {
-    return new Statement(this.db, this.sql, args.map(bindable));
+    return new Statement(this.db, this.sql, args.map(bindable) as SQLInputValue[]);
   }
   exec(): Result {
     const stmt = this.db.prepare(this.sql);

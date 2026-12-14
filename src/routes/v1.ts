@@ -7,9 +7,8 @@
 import { Hono, type Context } from "hono";
 import type { Env } from "../env";
 import { verifyApiKey } from "../lib/auth";
-import { disconnectAccount } from "../lib/accounts";
 import { checkUpload, putStream, signUploadKey, verifyUploadKey } from "../lib/media";
-import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { createPost, deletePost, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
 import { deliveriesFor, getMediaRows, getPostRow, getSetting, listAccountRows, mediaDTO, postDTOs, type PostRow } from "../lib/store";
 import { newId, sha256 } from "../lib/crypto";
 import { PLATFORM_ORDER, getPlatform } from "../platforms";
@@ -40,7 +39,9 @@ v1.put("/media/upload/:token", async (c) => {
   const bad = checkUpload(mime, size);
   if (bad) return apiError("invalid_media", bad, size > 0 ? 413 : 400);
   if (!c.req.raw.body) return apiError("invalid_media", "Empty upload.");
-  await putStream(c.env, key, c.req.raw.body, size, mime);
+  // One upload per link: a replayed link must not swap the file under a confirmed, scheduled post.
+  if (!(await putStream(c.env, key, c.req.raw.body, size, mime, { createOnly: true })))
+    return apiError("conflict", "This upload link was already used. Request a new one from /v1/media/presign.", 409);
   return c.body(null, 200);
 });
 

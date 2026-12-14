@@ -11,8 +11,12 @@ import {
 } from "./types";
 
 const API = "https://api.x.com/2";
-const SCOPES = "tweet.read tweet.write users.read offline.access media.write";
+/** `media` replaces the deprecated `media.write` alias. */
+const SCOPES = "tweet.read tweet.write users.read offline.access media";
+const MAX_IMAGES = 20;
+/** Simple upload (tweet_image). */
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** Chunked upload with tweet_gif; the simple upload only takes 5 MB GIFs and processes them synchronously. */
 const MAX_GIF_BYTES = 15 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
 /** Per-append size. One chunk is in memory at a time. */
@@ -20,6 +24,8 @@ export const CHUNK_BYTES = 4 * 1024 * 1024;
 /** INIT + this many APPENDs + FINALIZE stays well under the ~45 fetch budget of one step. */
 export const APPENDS_PER_STEP = 30;
 const MAX_STATUS_POLLS = 120;
+/** Images upload one request each (plus an R2 read); 10 per step keeps a 20-photo post inside the budget. */
+export const IMAGES_PER_STEP = 10;
 
 type Json = Record<string, any>;
 
@@ -117,16 +123,15 @@ async function readAll(m: MediaRef): Promise<ArrayBuffer> {
   return new Response(await m.open()).arrayBuffer();
 }
 
-/** Images (<= 5 MB, GIF <= 15 MB) are read into memory and sent in one multipart request. */
+/** Still images (<= 5 MB) are read into memory and sent in one multipart request. GIFs use the chunked flow. */
 async function uploadImage(token: string, m: MediaRef, n: number): Promise<string> {
-  const cap = isGif(m) ? MAX_GIF_BYTES : MAX_IMAGE_BYTES;
-  if (m.size > cap) {
-    throw new PlatformError(`Image ${n} is ${(m.size / 1024 / 1024).toFixed(1)} MB; X accepts at most ${cap / 1024 / 1024} MB for this type. Compress it and retry.`);
+  if (m.size > MAX_IMAGE_BYTES) {
+    throw new PlatformError(`Image ${n} is ${(m.size / 1024 / 1024).toFixed(1)} MB; X accepts at most ${MAX_IMAGE_BYTES / 1024 / 1024} MB per image. Compress it and retry.`);
   }
+  // The simple-upload schema takes only media, media_category and additional_owners.
   const form = new FormData();
   form.append("media", new Blob([await readAll(m)], { type: m.mime }), m.filename || "image");
-  form.append("media_category", isGif(m) ? "tweet_gif" : "tweet_image");
-  form.append("media_type", m.mime);
+  form.append("media_category", "tweet_image");
   return mediaIdOf(await xfetch(`${API}/media/upload`, { method: "POST", headers: bearer(token), body: form }, "X image upload"));
 }
 
@@ -137,14 +142,19 @@ type VideoStep = { id: string } | { wait: number; up: VideoUp };
 function processing(up: VideoUp, info: Json | undefined): VideoStep {
   if (!info || info.state === "succeeded") return { id: up.mediaId };
   if (info.state === "failed") {
-    throw new PlatformError(`X could not process the video: ${info.error?.message ?? info.error?.name ?? "unknown error"}`);
+    throw new PlatformError(`X could not process the media: ${info.error?.message ?? info.error?.name ?? "unknown error"}`);
   }
-  if (up.polls >= MAX_STATUS_POLLS) throw new PlatformError("X video processing timed out. Try a shorter or smaller video.", true);
+  if (up.polls >= MAX_STATUS_POLLS) throw new PlatformError("X media processing timed out. Try a shorter or smaller file.", true);
   return { wait: Math.max(1, Number(info.check_after_secs) || 5) * 1000, up: { ...up, phase: "status", polls: up.polls + 1 } };
 }
 
-async function videoStep(token: string, m: MediaRef, prev: VideoUp | undefined): Promise<VideoStep> {
-  if (m.size > MAX_VIDEO_BYTES) throw new PlatformError(`Video is ${(m.size / 1024 / 1024).toFixed(0)} MB; X accepts at most 512 MB.`);
+/** One step of the chunked flow (INIT, a batch of APPENDs, FINALIZE, STATUS) for a video or an animated GIF. */
+async function chunkedStep(token: string, m: MediaRef, prev: VideoUp | undefined): Promise<VideoStep> {
+  const gif = isGif(m);
+  const cap = gif ? MAX_GIF_BYTES : MAX_VIDEO_BYTES;
+  if (m.size > cap) {
+    throw new PlatformError(`${gif ? "GIF" : "Video"} is ${(m.size / 1024 / 1024).toFixed(1)} MB; X accepts at most ${cap / 1024 / 1024} MB.`);
+  }
   let up = prev;
   if (!up) {
     const init = await xfetch(
@@ -152,15 +162,15 @@ async function videoStep(token: string, m: MediaRef, prev: VideoUp | undefined):
       {
         method: "POST",
         headers: { ...bearer(token), "content-type": "application/json" },
-        body: JSON.stringify({ media_type: m.mime || "video/mp4", total_bytes: m.size, media_category: "tweet_video" }),
+        body: JSON.stringify({ media_type: m.mime || "video/mp4", total_bytes: m.size, media_category: gif ? "tweet_gif" : "tweet_video" }),
       },
-      "X video upload",
+      "X media upload",
     );
     up = { mediaId: mediaIdOf(init), seg: 0, phase: "append", polls: 0 };
   }
 
   if (up.phase === "status") {
-    const d = await xfetch(`${API}/media/upload?command=STATUS&media_id=${up.mediaId}`, { headers: bearer(token) }, "X video status");
+    const d = await xfetch(`${API}/media/upload?command=STATUS&media_id=${up.mediaId}`, { headers: bearer(token) }, "X media status");
     return processing(up, d.data?.processing_info);
   }
 
@@ -168,13 +178,41 @@ async function videoStep(token: string, m: MediaRef, prev: VideoUp | undefined):
     const form = new FormData();
     form.append("media", new Blob([await new Response(await m.open({ offset: part.offset, length: part.length })).arrayBuffer()]), "chunk");
     form.append("segment_index", String(part.segment));
-    await xfetch(`${API}/media/upload/${up.mediaId}/append`, { method: "POST", headers: bearer(token), body: form }, "X video upload");
+    await xfetch(`${API}/media/upload/${up.mediaId}/append`, { method: "POST", headers: bearer(token), body: form }, "X media upload");
     up = { ...up, seg: part.segment + 1 };
   }
   if (up.seg < segmentCount(m.size)) return { wait: 1000, up };
 
-  const fin = await xfetch(`${API}/media/upload/${up.mediaId}/finalize`, { method: "POST", headers: bearer(token) }, "X video upload");
+  const fin = await xfetch(`${API}/media/upload/${up.mediaId}/finalize`, { method: "POST", headers: bearer(token) }, "X media upload");
   return processing(up, fin.data?.processing_info);
+}
+
+// ---------- create the post ----------
+
+/**
+ * POST /2/tweets has no idempotency key, so a create whose outcome is unknown
+ * (5xx, network error, 2xx without an id) must not go back to the runner as a
+ * retryable error: the retry would post a second copy.
+ */
+async function createPost(token: string, body: Json): Promise<string> {
+  const unconfirmed = (why: string) =>
+    new PlatformError(`X did not confirm the post (${why}). It may have been published: check your profile before retrying, so it isn't posted twice.`);
+  let res: Response;
+  try {
+    res = await fetch(`${API}/tweets`, {
+      method: "POST",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    throw unconfirmed(e instanceof Error ? e.message : "network error");
+  }
+  const data = (await res.json().catch(() => ({}))) as Json;
+  if (res.status >= 500) throw unconfirmed(`${res.status} ${parseXError(data, res.status)}`);
+  if (!res.ok) throw mapXError(res.status, data, "X post failed");
+  const id = data.data?.id;
+  if (!id) throw unconfirmed("no post id in the response");
+  return String(id);
 }
 
 // ---------- platform ----------
@@ -186,28 +224,30 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
   if (images.length + videos.length !== input.media.length) throw new PlatformError("X only accepts images and video.");
   if (videos.length && images.length) throw new PlatformError("X cannot mix a video with images in one post.");
   if (videos.length > 1) throw new PlatformError("X allows one video per post.");
-  if (images.length > 4) throw new PlatformError("X allows at most 4 images per post.");
+  if (images.length > MAX_IMAGES) throw new PlatformError(`X allows at most ${MAX_IMAGES} images per post.`);
   if (images.some(isGif) && images.length > 1) throw new PlatformError("X allows a GIF only on its own.");
 
   const st = input.state as { ids?: string[]; up?: VideoUp };
-  let ids = st.ids ?? [];
-  if (!ids.length && images.length) {
-    for (let i = 0; i < images.length; i++) ids.push(await uploadImage(token, images[i], i + 1));
-  } else if (!ids.length && videos.length) {
-    const r = await videoStep(token, videos[0], st.up);
-    if ("wait" in r) return { kind: "wait", afterMs: r.wait, state: { up: r.up } };
-    ids = [r.id];
+  // A GIF (always alone) and a video go through the chunked, asynchronously processed flow.
+  const chunked = videos[0] ?? (images.length === 1 && isGif(images[0]) ? images[0] : undefined);
+  let ids = [...(st.ids ?? [])];
+  if (chunked) {
+    if (!ids.length) {
+      const r = await chunkedStep(token, chunked, st.up);
+      if ("wait" in r) return { kind: "wait", afterMs: r.wait, state: { up: r.up } };
+      ids = [r.id];
+    }
+  } else if (ids.length < images.length) {
+    const stop = Math.min(images.length, ids.length + IMAGES_PER_STEP);
+    for (let i = ids.length; i < stop; i++) ids.push(await uploadImage(token, images[i], i + 1));
+    if (ids.length < images.length) return { kind: "wait", afterMs: 1000, state: { ids } };
   }
 
-  const body: Json = { text: input.text };
+  // text is required unless media is provided; send it only when there is some.
+  const body: Json = {};
+  if (input.text) body.text = input.text;
   if (ids.length) body.media = { media_ids: ids };
-  const d = await xfetch(
-    `${API}/tweets`,
-    { method: "POST", headers: { ...bearer(token), "content-type": "application/json" }, body: JSON.stringify(body) },
-    "X post failed",
-  );
-  const id = d.data?.id;
-  if (!id) throw new PlatformError("X did not return the new post's id.", true);
+  const id = await createPost(token, body);
   const who = ctx.account.username ?? "i";
   return { kind: "done", platformPostId: String(id), url: `https://x.com/${who}/status/${id}` };
 }
@@ -266,5 +306,5 @@ export const x: Platform = {
       return { kind: "error", message: e instanceof Error ? e.message : "X publish failed", retryable: true };
     }
   },
-  limits: { maxChars: 280, maxImages: 4, allowsVideo: true, textOnly: true },
+  limits: { maxChars: 280, maxImages: MAX_IMAGES, allowsVideo: true, textOnly: true },
 };
