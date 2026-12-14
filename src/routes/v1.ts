@@ -7,11 +7,10 @@ import { Hono, type Context } from "hono";
 import type { Env } from "../env";
 import { verifyApiKey } from "../lib/auth";
 import { checkUpload, putStream, signUploadKey, verifyUploadKey } from "../lib/media";
-import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { createPost, deletePost, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
 import { deliveriesFor, getMediaRows, getPostRow, listAccountRows, mediaDTO, postDTOs, type PostRow } from "../lib/store";
 import { newId, sha256 } from "../lib/crypto";
 import type { CreatePost, PostDTO } from "../shared/api";
-import { cancelDelivery } from "../scheduler/delivery";
 
 type C = Context<{ Bindings: Env }>;
 export const v1 = new Hono<{ Bindings: Env }>();
@@ -99,11 +98,7 @@ v1.post("/accounts/connect", async (c) => {
 });
 
 v1.delete("/accounts/:id", async (c) => {
-  const id = c.req.param("id");
-  const open = await c.env.DB.prepare("SELECT id FROM deliveries WHERE account_id = ? AND status IN ('pending','running')").bind(id).all<{ id: string }>();
-  for (const d of open.results) await cancelDelivery(c.env, d.id);
-  const r = await c.env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(id).run();
-  return r.meta.changes ? c.body(null, 204) : apiError("not_found", "Account not found.", 404);
+  return (await disconnectAccount(c.env, c.req.param("id"))) ? c.body(null, 204) : apiError("not_found", "Account not found.", 404);
 });
 
 // ---------- posts ----------
