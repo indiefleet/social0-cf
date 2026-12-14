@@ -47,21 +47,5 @@ export function AuthGate({ children }: { children?: ReactNode }) {
 export const fmtTime = (ms: number, tz: string) =>
   new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: tz }).format(ms);
 
-/** Epoch ms -> "YYYY-MM-DDTHH:mm" wall-clock in tz (for datetime-local). */
-export function toLocalInput(ms: number, tz: string) {
-  const p = Object.fromEntries(
-    new Intl.DateTimeFormat("en-CA", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
-      .formatToParts(ms).map((x) => [x.type, x.value]),
-  );
-  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
-}
-
-/** "YYYY-MM-DDTHH:mm" wall-clock in tz -> epoch ms. */
-export function fromLocalInput(v: string, tz: string) {
-  const asUtc = Date.parse(v + ":00Z");
-  // Offset of tz at that instant; one correction pass handles DST edges well enough.
-  const off = (t: number) => Date.parse(toLocalInput(t, tz) + ":00Z") - t;
-  let t = asUtc - off(asUtc);
-  t = asUtc - off(t);
-  return t;
-}
+/** Epoch ms <-> "YYYY-MM-DDTHH:mm" wall clock in tz (for datetime-local). Shared with the Worker's /v1 parsing. */
+export { toDateTimeLocal as toLocalInput, fromDateTimeLocal as fromLocalInput } from "../../../src/shared/time";

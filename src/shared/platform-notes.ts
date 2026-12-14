@@ -5,7 +5,7 @@ import type { PlatformId } from "./api";
  * docs page for each platform. Keep each note short and sourced in the docs page.
  */
 export const PLATFORM_NOTES: Record<PlatformId, { minutes: number; note: string; docsUrl: string }> = {
-  bluesky: { minutes: 2, note: "No developer app needed. Use an App Password. Up to 4 images per post, 1 MB each.", docsUrl: "https://docs.social0.app/self-host/bluesky" },
+  bluesky: { minutes: 2, note: "No developer app needed. Use an App Password. Up to 4 images per post, 2 MB each.", docsUrl: "https://docs.social0.app/self-host/bluesky" },
   x: { minutes: 10, note: "Pay-per-use: about $0.015 per post, $0.20 if it has a link. You buy credits first.", docsUrl: "https://docs.social0.app/self-host/x" },
   linkedin: { minutes: 10, note: "No review needed, but tokens last 60 days, so you reconnect about every two months.", docsUrl: "https://docs.social0.app/self-host/linkedin" },
   threads: { minutes: 15, note: "Only Threads Testers on your app can connect, which is fine for you. 250 posts a day.", docsUrl: "https://docs.social0.app/self-host/threads" },

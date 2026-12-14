@@ -219,16 +219,20 @@ export async function disconnectAccount(env: Env, accountId: string): Promise<bo
     .bind(accountId)
     .all<{ id: string; post_id: string; post_status: PostStatus }>();
   const r = await env.DB.batch([
-    env.DB.prepare("DELETE FROM deliveries WHERE account_id = ? AND status = 'pending' AND post_id IN (SELECT id FROM posts WHERE status = 'draft')").bind(
-      accountId,
-    ),
+    // Drafts, and scheduled posts that still have other targets, just lose this account.
+    env.DB.prepare(
+      `DELETE FROM deliveries WHERE account_id = ? AND status = 'pending' AND (
+         post_id IN (SELECT id FROM posts WHERE status = 'draft')
+         OR (post_id IN (SELECT id FROM posts WHERE status = 'scheduled')
+             AND EXISTS (SELECT 1 FROM deliveries o WHERE o.post_id = deliveries.post_id AND o.account_id != deliveries.account_id)))`,
+    ).bind(accountId),
     env.DB.prepare(
       "UPDATE deliveries SET status = 'failed', error = 'Account disconnected', state = '{}', updated_at = ? WHERE account_id = ? AND status IN ('pending', 'running')",
     ).bind(Date.now(), accountId),
     env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
   ]);
   const queued = open.results.filter((d) => d.post_status !== "draft");
-  await cancelQuietly(env, queued.map((d) => d.id));
+  await cancelQuietly(env, queued.map((d) => d.id)); // dropped scheduled targets had alarms too
   for (const postId of new Set(queued.map((d) => d.post_id))) await refreshPostStatus(env, postId);
   return (r[2].meta.changes ?? 0) > 0;
 }
@@ -238,7 +242,16 @@ const isPostStatus = (s: string): s is PostStatus => (POST_STATUSES as readonly 
 
 export async function listPosts(
   env: Env,
-  q: { status?: string | null; from?: number; to?: number; limit?: number; offset?: number; accountId?: string | null },
+  q: {
+    status?: string | null;
+    from?: number;
+    to?: number;
+    limit?: number;
+    offset?: number;
+    accountId?: string | null;
+    platform?: string | null;
+    search?: string | null;
+  },
 ): Promise<{ rows: PostRow[]; total: number }> {
   const where: string[] = [];
   const args: unknown[] = [];
@@ -253,6 +266,8 @@ export async function listPosts(
   if (q.from) where.push("COALESCE(scheduled_at, created_at) >= ?"), args.push(q.from);
   if (q.to) where.push("COALESCE(scheduled_at, created_at) < ?"), args.push(q.to);
   if (q.accountId) where.push("id IN (SELECT post_id FROM deliveries WHERE account_id = ?)"), args.push(q.accountId);
+  if (q.platform) where.push("id IN (SELECT post_id FROM deliveries WHERE platform = ?)"), args.push(q.platform);
+  if (q.search) where.push("text LIKE ? ESCAPE '\\'"), args.push(`%${q.search.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
   const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const order = q.status === "scheduled" ? "scheduled_at ASC" : "COALESCE(published_at, scheduled_at, created_at) DESC";
   const [rows, count] = await env.DB.batch([

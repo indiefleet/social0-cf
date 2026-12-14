@@ -96,7 +96,8 @@ export async function mockApi(method: string, path: string, body: any): Promise<
   }
   if (m === "GET /api/posts") {
     const s = url.searchParams.get("status");
-    const set: Record<string, string[]> = { scheduled: ["scheduled", "publishing"], published: ["published", "partial"], failed: ["failed"], draft: ["draft"] };
+    // Same buckets as listPosts in src/lib/posts.ts.
+    const set: Record<string, string[]> = { scheduled: ["scheduled", "publishing"], published: ["published"], failed: ["failed", "partial"], draft: ["draft"] };
     return state.posts.filter((x) => !s || set[s]?.includes(x.status));
   }
   if (m === "POST /api/posts") {

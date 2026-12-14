@@ -350,9 +350,10 @@ describe("disconnectAccount", () => {
     // A draft simply loses that target.
     expect(deliveries(draft.id).map((d) => d.account_id)).toEqual([a2]);
     expect(post(draft.id).status).toBe("draft");
-    // The other account's delivery still runs and the post ends partial.
+    // A scheduled post with another target drops this one; the rest still publishes.
+    expect(deliveries(both.id).map((d) => d.account_id)).toEqual([a2]);
     await obj(both.deliveries.find((d) => d.accountId === a2)!.id).alarm();
-    expect(post(both.id).status).toBe("partial");
+    expect(post(both.id).status).toBe("published");
     expect(await disconnectAccount(env, a1)).toBe(false);
   });
 });

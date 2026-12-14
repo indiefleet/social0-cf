@@ -191,8 +191,10 @@ api.get("/posts/:id", async (c) => {
 });
 
 api.patch("/posts/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!(await getPostRow(c.env, id))) return err("Not found.", 404);
   const body = await c.req.json<Partial<CreatePost>>();
-  return c.json(await updatePost(c.env, c.req.param("id"), body, new URL(c.req.url).origin));
+  return c.json(await updatePost(c.env, id, normalizePatch(body), new URL(c.req.url).origin));
 });
 
 api.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : err("Not found.", 404)));
@@ -201,14 +203,20 @@ api.post("/posts/:id/retry", async (c) =>
   c.json(await publishExisting(c.env, c.req.param("id"), { onlyFailed: true }, new URL(c.req.url).origin)),
 );
 
-api.post("/posts/:id/publish", async (c) => c.json(await publishExisting(c.env, c.req.param("id"), {}, new URL(c.req.url).origin)));
+api.post("/posts/:id/publish", async (c) => {
+  const post = await getPostRow(c.env, c.req.param("id"));
+  if (!post) return err("Not found.", 404);
+  // Re-arming deliveries that are already running could publish twice.
+  if (post.status === "publishing") return err("This post is already publishing.", 409);
+  return c.json(await publishExisting(c.env, post.id, {}, new URL(c.req.url).origin));
+});
 
 // ---------- media ----------
 
 api.post("/media", async (c) => {
   const mime = (c.req.header("content-type") ?? "").split(";")[0].trim();
   const size = Number(c.req.header("content-length"));
-  const filename = (c.req.header("x-filename") ?? "upload").slice(0, 200);
+  const filename = headerFilename(c.req.header("x-filename"));
   const bad = checkUpload(mime, size);
   if (bad) return err(bad, bad.includes("100 MB") ? 413 : 400);
   const { id } = await storeUpload(c.env, c.req.raw.body!, size, mime, filename);
@@ -242,19 +250,49 @@ api.delete("/keys/:id", async (c) => {
 
 api.onError((e) => {
   if (e instanceof InputError) return err(e.message);
+  if (e instanceof SyntaxError) return err("Invalid JSON body.");
   console.error(e);
   return err("Something went wrong. Check `wrangler tail` for details.", 500);
 });
+
+function scheduledAtOf(v: unknown): number | null {
+  if (v == null) return null;
+  const t = Number(v);
+  if (!Number.isFinite(t) || t <= 0) throw new InputError("scheduledAt must be a time in epoch milliseconds.");
+  return t;
+}
+
+const options = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
 function normalize(b: CreatePost): CreatePost {
   return {
     text: String(b.text ?? "").slice(0, 10_000),
     mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String).slice(0, 20) : [],
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String).slice(0, 50) : [],
-    options: b.options && typeof b.options === "object" ? b.options : {},
-    scheduledAt: b.scheduledAt == null ? null : Number(b.scheduledAt),
+    options: options(b.options),
+    scheduledAt: scheduledAtOf(b.scheduledAt),
     draft: !!b.draft,
   };
 }
 
-export { normalize, getSetting };
+/** Like normalize, but keeps "not sent" distinct from "cleared" so a PATCH only changes what it names. */
+function normalizePatch(b: Partial<CreatePost>): Partial<CreatePost> {
+  if (!b || typeof b !== "object" || Array.isArray(b)) throw new InputError("Body must be a JSON object.");
+  const full = normalize({ text: "", mediaIds: [], accountIds: [], scheduledAt: null, ...b });
+  const out: Partial<CreatePost> = {};
+  for (const k of ["text", "mediaIds", "accountIds", "options", "scheduledAt", "draft"] as const) if (k in b) Object.assign(out, { [k]: full[k] });
+  return out;
+}
+
+/** The SPA percent-encodes x-filename (headers are ASCII-only); other clients may send it raw. */
+function headerFilename(raw: string | undefined): string {
+  let name = raw ?? "";
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    // Not percent-encoded: keep it as sent.
+  }
+  return name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "upload";
+}
+
+export { normalize, normalizePatch, headerFilename, getSetting };

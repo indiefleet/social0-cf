@@ -5,6 +5,7 @@ import type { CreatePost, MediaDTO, PostDTO } from "../../../src/shared/api";
 import { api, uploadMedia } from "../lib/api";
 import { fromLocalInput, toLocalInput, useApp } from "../lib/app";
 import { fitImage, fmtMB } from "../lib/image";
+import { countChars, imageByteCap, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
 import { AccountAvatar } from "../components/PlatformIcon";
 import { ErrorBox, Field, PageHeader, Spinner, button, card, cx, inputCls, useToast } from "../components/ui";
 
@@ -19,7 +20,8 @@ const TIKTOK_PRIVACY = [
 
 type Item = { key: string; name: string; mime: string; preview: string; progress: number; media?: MediaDTO; error?: string };
 
-const count = (s: string) => [...s].length;
+const VIDEO_TYPES: readonly string[] = UPLOAD_VIDEO_TYPES;
+const revoke = (i: Item) => { if (i.preview.startsWith("blob:")) URL.revokeObjectURL(i.preview); };
 
 export default function Composer() {
   const { boot, reload } = useApp();
@@ -45,7 +47,8 @@ export default function Composer() {
     api<PostDTO>("GET", `/api/posts/${editId}`)
       .then((p) => {
         setText(p.text);
-        setPicked(new Set(p.deliveries.map((d) => d.accountId)));
+        // Deliveries can point at an account disconnected since; it can't be shown or unpicked, so drop it.
+        setPicked(new Set(p.deliveries.map((d) => d.accountId).filter((id) => boot.accounts.some((a) => a.id === id))));
         setItems(p.media.map((m) => ({ key: m.id, name: m.filename, mime: m.mime, preview: m.url, progress: 100, media: m })));
         const tt = (p.options.tiktok as { privacy?: string } | undefined)?.privacy;
         if (tt) setPrivacy(tt);
@@ -53,15 +56,22 @@ export default function Composer() {
       })
       .catch((e) => setLoadErr(e.message))
       .finally(() => setLoading(false));
+    // boot.accounts is only read to filter the loaded post once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editId, tz]);
+
+  // Free the blob: previews when the composer goes away.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  useEffect(() => () => itemsRef.current.forEach(revoke), []);
 
   const accounts = boot.accounts.filter((a) => a.status === "active" || picked.has(a.id));
   const selected = useMemo(() => boot.accounts.filter((a) => picked.has(a.id)), [boot.accounts, picked]);
   const selPlatforms = useMemo(() => boot.platforms.filter((p) => selected.some((a) => a.platform === p.id)), [boot.platforms, selected]);
-  const hasBluesky = selPlatforms.some((p) => p.id === "bluesky");
+  const selIds = selPlatforms.map((p) => p.id);
   const uploading = items.some((i) => !i.media && !i.error);
   const media = items.filter((i) => i.media);
-  const n = count(text);
+  const n = countChars(text);
 
   const warnings: string[] = [];
   for (const p of selPlatforms) {
@@ -70,13 +80,13 @@ export default function Composer() {
     if (imgs > p.limits.maxImages) warnings.push(`${p.name} takes at most ${p.limits.maxImages} images.`);
     if (!p.limits.allowsVideo && media.some((i) => i.mime.startsWith("video/"))) warnings.push(`${p.name} does not accept video here.`);
   }
-  if (hasBluesky && media.some((i) => i.media && i.media.size > MB && i.mime.startsWith("image/")))
-    warnings.push("Some images are over Bluesky's 1 MB limit. Remove and re-add them with Bluesky selected to compress them.");
+  const tooBig = selPlatforms.filter((p) => media.some((i) => i.mime.startsWith("image/") && i.media!.size > imageByteCap([p.id], i.mime)));
+  if (tooBig.length)
+    warnings.push(`Some images are too large for ${tooBig.map((p) => p.name).join(", ")}. Remove and re-add them with these accounts selected to compress them.`);
   const over = selPlatforms.filter((p) => n > p.limits.maxChars);
 
   async function addFiles(files: FileList | null) {
     if (!files) return;
-    const cap = hasBluesky ? MB : 8 * MB;
     for (const file of Array.from(files)) {
       const key = crypto.randomUUID();
       const base: Item = { key, name: file.name, mime: file.type, preview: URL.createObjectURL(file), progress: 0 };
@@ -85,9 +95,10 @@ export default function Composer() {
       try {
         let blob: Blob = file, name = file.name;
         if (file.type.startsWith("video/")) {
+          if (!VIDEO_TYPES.includes(file.type)) throw new Error(`${file.name} is not MP4, MOV or WebM. Convert it first.`);
           if (file.size > VIDEO_CAP) throw new Error(`${file.name} is ${fmtMB(file.size)}. Videos can be at most 100 MB.`);
         } else if (file.type.startsWith("image/")) {
-          ({ blob, name } = await fitImage(file, cap));
+          ({ blob, name } = await fitImage(file, imageByteCap(selIds, file.type)));
         } else throw new Error(`${file.name} is not an image or video.`);
         patch({ mime: blob.type || file.type, name });
         const m = await uploadMedia(blob, name, (progress) => patch({ progress }));
@@ -122,7 +133,8 @@ export default function Composer() {
       await (editId ? api("PATCH", `/api/posts/${editId}`, body) : api("POST", "/api/posts", body));
       await reload();
       toast(kind === "draft" ? "Draft saved." : mode === "now" ? "Publishing now." : "Post scheduled.");
-      nav(kind === "draft" ? "/posts?status=draft" : mode === "now" ? "/posts?status=published" : "/posts");
+      // A post sent now is "publishing" for a while; it shows on the default tab, not under Published.
+      nav(kind === "draft" ? "/posts?status=draft" : "/posts");
     } catch (e) {
       setFormErr(e instanceof Error ? e.message : "Could not save the post");
       setBusy(false);
@@ -185,7 +197,7 @@ export default function Composer() {
                     <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(i.progress, 4)}%` }} />
                   </div>
                 ) : <p className="mt-1 truncate text-xs text-text-muted">{i.media ? `${i.name} · ${fmtMB(i.media.size)}` : i.name}</p>}
-                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => setItems((c) => c.filter((x) => x.key !== i.key))}
+                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => { revoke(i); setItems((c) => c.filter((x) => x.key !== i.key)); }}
                   className="absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-bg-elevated text-text-muted hover:text-text">
                   <X className="size-3" aria-hidden />
                 </button>
@@ -197,7 +209,7 @@ export default function Composer() {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle px-3 py-2">
           <input ref={fileRef} id="file" type="file" multiple accept="image/*,video/*" className="sr-only" onChange={(e) => addFiles(e.target.files)} />
           <button type="button" onClick={() => fileRef.current?.click()} className={button("ghost")}><ImagePlus className="size-4" aria-hidden /> Add media</button>
-          <span className="text-xs text-text-subtle">Images are shrunk to {hasBluesky ? "1 MB (Bluesky)" : "8 MB"} automatically. Videos up to 100 MB.</span>
+          <span className="text-xs text-text-subtle">Images are shrunk to {fmtMB(imageByteCap(selIds, "image/jpeg"))} automatically. Videos up to 100 MB.</span>
           <div className="ml-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums" aria-live="polite">
             {selPlatforms.length === 0 ? <span className="text-text-subtle">{n} characters</span> : selPlatforms.map((p) => (
               <span key={p.id} className={n > p.limits.maxChars ? "font-semibold text-danger" : "text-text-muted"}>{p.name} {n}/{p.limits.maxChars}</span>

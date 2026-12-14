@@ -47,7 +47,8 @@ export function uploadMedia(file: Blob, filename: string, onProgress: (pct: numb
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/media");
     xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
-    xhr.setRequestHeader("x-filename", filename.replace(/[^\x20-\x7e]/g, "_"));
+    // Header values must be ASCII; the Worker decodes this (src/routes/api.ts).
+    xhr.setRequestHeader("x-filename", encodeURIComponent(filename));
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.round((e.loaded / e.total) * 100));
     xhr.onload = () => {
       let data: { error?: string } & Partial<MediaDTO> = {};
