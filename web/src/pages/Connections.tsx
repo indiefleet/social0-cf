@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Check, ExternalLink, TriangleAlert } from "lucide-react";
 import type { AccountDTO, AppFieldDTO, PlatformInfo } from "../../../src/shared/api";
@@ -7,6 +7,16 @@ import { api } from "../lib/api";
 import { useApp } from "../lib/app";
 import { AccountAvatar, PlatformTile } from "../components/PlatformIcon";
 import { CopyField, Drawer, Field, PageHeader, StatusPill, button, cx, inputCls, useToast } from "../components/ui";
+
+/** Codes the OAuth callback (src/routes/oauth.ts) or the platform put in ?error=; anything else is already a sentence. */
+const OAUTH_ERRORS: Record<string, string> = {
+  access_denied: "Access was denied or the sign-in was cancelled.",
+  user_cancelled_login: "The sign-in was cancelled.",
+  user_cancelled_authorize: "The sign-in was cancelled.",
+  unknown_platform: "That platform isn't supported.",
+  missing_app_keys: "Save your developer app keys first, then connect.",
+};
+const oauthErrorMessage = (code: string) => OAUTH_ERRORS[code] ?? code;
 
 function steps(p: PlatformInfo) {
   const noApp = p.connectKind === "credentials";
@@ -160,13 +170,15 @@ export default function Connections() {
   const [sp, setSp] = useSearchParams();
   const selected = boot.platforms.find((p) => p.id === sp.get("platform"));
 
-  // OAuth callback result: toast once, then clear the params.
+  // OAuth callback result: toast once (StrictMode runs effects twice in dev), then clear the params.
+  const handled = useRef(false);
   useEffect(() => {
     const ok = sp.get("connected"), err = sp.get("error");
-    if (!ok && !err) return;
+    if ((!ok && !err) || handled.current) return;
+    handled.current = true;
     const name = boot.platforms.find((p) => p.id === ok)?.name ?? ok;
     if (ok) toast(`${name} connected.`);
-    if (err) toast(`Could not connect: ${err}`, "error");
+    if (err) toast(`Could not connect: ${oauthErrorMessage(err)}`, "error");
     const next = new URLSearchParams(sp);
     next.delete("connected"); next.delete("error");
     if (ok && !next.get("platform")) next.set("platform", ok);
