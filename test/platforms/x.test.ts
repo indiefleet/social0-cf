@@ -105,7 +105,8 @@ describe("oauth", () => {
     if (x.connect.kind !== "oauth") throw new Error();
     const u = new URL(x.connect.authorizeUrl({ app: { clientId: "id", clientSecret: "s" }, redirectUri: "https://h/cb", state: "st", codeChallenge: "cc" }));
     expect(u.searchParams.get("code_challenge_method")).toBe("S256");
-    expect(u.searchParams.get("scope")).toBe("tweet.read tweet.write users.read offline.access media.write");
+    // `media` replaces the deprecated `media.write` alias.
+    expect(u.searchParams.get("scope")).toBe("tweet.read tweet.write users.read offline.access media");
   });
   it("refresh keeps the rotated refresh token and sends basic auth", async () => {
     let auth = "";
@@ -116,5 +117,101 @@ describe("oauth", () => {
     const t = await x.refresh!({ app: { clientId: "id", clientSecret: "sec" }, tokens: { accessToken: "old", refreshToken: "r1" }, account: ctx().account });
     expect(auth).toBe(`Basic ${btoa("id:sec")}`);
     expect(t).toMatchObject({ accessToken: "new", refreshToken: "r2" });
+  });
+});
+
+describe("docs conformance", () => {
+  it("simple image upload sends only media and media_category (schema has additionalProperties: false)", async () => {
+    let fields: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/media/upload")) {
+        fields = [...(init!.body as FormData).keys()].sort();
+        return Response.json({ data: { id: "m1" } });
+      }
+      return Response.json({ data: { id: "7" } }, { status: 201 });
+    });
+    await x.publish(ctx(), { text: "pic", media: [media("image/png", 10)], options: {}, state: {} });
+    expect(fields).toEqual(["media", "media_category"]);
+  });
+
+  it("GIFs go through the chunked upload with tweet_gif (async processing, 15 MB)", async () => {
+    let init: any;
+    vi.stubGlobal("fetch", async (url: string, req?: RequestInit) => {
+      if (url.endsWith("/initialize")) {
+        init = JSON.parse(req!.body as string);
+        return Response.json({ data: { id: "g1" } });
+      }
+      if (url.endsWith("/append")) return Response.json({ data: { expires_at: 1 } });
+      if (url.endsWith("/finalize")) return Response.json({ data: { id: "g1", processing_info: { state: "pending", check_after_secs: 1 } } });
+      throw new Error(url);
+    });
+    const r = await x.publish(ctx(), { text: "gif", media: [media("image/gif", 10 * 1024 * 1024)], options: {}, state: {} });
+    expect(init).toEqual({ media_type: "image/gif", total_bytes: 10 * 1024 * 1024, media_category: "tweet_gif" });
+    expect(r).toMatchObject({ kind: "wait", state: { up: { mediaId: "g1", phase: "status" } } });
+  });
+
+  it("rejects GIFs over 15 MB before uploading", async () => {
+    const r = await x.publish(ctx(), { text: "gif", media: [media("image/gif", 16 * 1024 * 1024)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+  });
+
+  it("allows up to 20 photos per post", async () => {
+    let n = 0;
+    let body: any;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/media/upload")) return Response.json({ data: { id: `m${++n}` } });
+      body = JSON.parse(init!.body as string);
+      return Response.json({ data: { id: "7" } }, { status: 201 });
+    });
+    const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 10));
+    expect(await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} })).toMatchObject({ kind: "done" });
+    expect(body.media.media_ids).toHaveLength(20);
+    expect(x.limits.maxImages).toBe(20);
+    const r = await x.publish(ctx(), { text: "too many", media: [...imgs, media("image/jpeg", 10)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+  });
+
+  it("omits empty text when media is attached (text is required unless media is provided)", async () => {
+    let body: any;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/media/upload")) return Response.json({ data: { id: "m1" } });
+      body = JSON.parse(init!.body as string);
+      return Response.json({ data: { id: "7" } }, { status: 201 });
+    });
+    await x.publish(ctx(), { text: "", media: [media("image/png", 10)], options: {}, state: {} });
+    expect(body).toEqual({ media: { media_ids: ["m1"] } });
+  });
+});
+
+describe("no double posts", () => {
+  const post = () => x.publish(ctx(), { text: "hi", media: [], options: {}, state: {} });
+
+  it("a 5xx on create post is not retried (X may have created it)", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ title: "Service Unavailable" }, { status: 503 }));
+    const r = await post();
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as { message: string }).message).toMatch(/check/i);
+  });
+
+  it("a network error on create post is not retried", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("fetch failed");
+    });
+    expect(await post()).toMatchObject({ kind: "error", retryable: false });
+  });
+
+  it("a 2xx without an id is not retried", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({}, { status: 201 }));
+    expect(await post()).toMatchObject({ kind: "error", retryable: false });
+  });
+
+  it("a 429 on create post is still retryable (X refused it)", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ title: "Too Many Requests" }, { status: 429 }));
+    expect(await post()).toMatchObject({ kind: "error", retryable: true });
+  });
+
+  it("a 5xx during media upload stays retryable (nothing was posted yet)", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({}, { status: 503 }));
+    expect(await x.publish(ctx(), { text: "pic", media: [media("image/png", 10)], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
   });
 });
