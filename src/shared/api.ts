@@ -10,13 +10,14 @@
  * PUT    /api/platforms/:id/app {values}                 -> PlatformInfo   (save developer-app keys)
  * DELETE /api/platforms/:id/app                          -> 204
  * POST   /api/platforms/:id/connect {values?}            -> {redirectUrl} (oauth) | {accounts: AccountDTO[]} (credentials)
- * DELETE /api/accounts/:id                               -> 204
+ * DELETE /api/accounts/:id                               -> 204 (drafts/scheduled posts drop it; others fail it)
  * GET    /api/posts?status=&from=&to=                    -> PostDTO[]  (from/to epoch ms)
  * POST   /api/posts            CreatePost                -> PostDTO
  * GET    /api/posts/:id                                  -> PostDTO (+ events)
  * PATCH  /api/posts/:id        Partial<CreatePost>       -> PostDTO (drafts/scheduled only)
  * DELETE /api/posts/:id                                  -> 204
  * POST   /api/posts/:id/retry                            -> PostDTO (re-runs failed deliveries)
+ * POST   /api/posts/:id/publish                          -> PostDTO (publish now; 409 while already publishing)
  * POST   /api/media            raw body, headers content-type + x-filename -> MediaDTO  (max 100 MB)
  * GET    /api/keys                                       -> ApiKeyDTO[]
  * POST   /api/keys             {name}                    -> ApiKeyDTO & {key}  (key shown once)
