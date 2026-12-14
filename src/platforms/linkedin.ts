@@ -19,6 +19,8 @@ const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif"]);
 const VIDEO_MIME = "video/mp4";
 /** INIT + this many part PUTs + finalize stays well under the ~45 fetch budget of one step. */
 export const PARTS_PER_STEP = 30;
+/** Each image is an initializeUpload + a PUT (and an R2 read); 10 per step keeps a 20-image post inside the budget. */
+export const IMAGES_PER_STEP = 10;
 const MAX_POLLS = 120;
 
 type Json = Record<string, any>;
@@ -211,8 +213,10 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
   const st = input.state as { images?: string[]; video?: VideoState };
   let content: Json | undefined;
   if (images.length) {
-    const urns = st.images ?? [];
-    for (let i = urns.length; i < images.length; i++) urns.push(await uploadImage(token, owner, images[i]));
+    const urns = [...(st.images ?? [])];
+    const stop = Math.min(images.length, urns.length + IMAGES_PER_STEP);
+    for (let i = urns.length; i < stop; i++) urns.push(await uploadImage(token, owner, images[i]));
+    if (urns.length < images.length) return { kind: "wait", afterMs: 1000, state: { images: urns } };
     content = urns.length === 1 ? { media: { id: urns[0] } } : { multiImage: { images: urns.map((id) => ({ id })) } };
   } else if (videos.length) {
     const r = await videoStep(token, owner, videos[0], st.video);

@@ -24,6 +24,8 @@ export const CHUNK_BYTES = 4 * 1024 * 1024;
 /** INIT + this many APPENDs + FINALIZE stays well under the ~45 fetch budget of one step. */
 export const APPENDS_PER_STEP = 30;
 const MAX_STATUS_POLLS = 120;
+/** Images upload one request each (plus an R2 read); 10 per step keeps a 20-photo post inside the budget. */
+export const IMAGES_PER_STEP = 10;
 
 type Json = Record<string, any>;
 
@@ -228,13 +230,17 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
   const st = input.state as { ids?: string[]; up?: VideoUp };
   // A GIF (always alone) and a video go through the chunked, asynchronously processed flow.
   const chunked = videos[0] ?? (images.length === 1 && isGif(images[0]) ? images[0] : undefined);
-  let ids = st.ids ?? [];
-  if (!ids.length && chunked) {
-    const r = await chunkedStep(token, chunked, st.up);
-    if ("wait" in r) return { kind: "wait", afterMs: r.wait, state: { up: r.up } };
-    ids = [r.id];
-  } else if (!ids.length && images.length) {
-    for (let i = 0; i < images.length; i++) ids.push(await uploadImage(token, images[i], i + 1));
+  let ids = [...(st.ids ?? [])];
+  if (chunked) {
+    if (!ids.length) {
+      const r = await chunkedStep(token, chunked, st.up);
+      if ("wait" in r) return { kind: "wait", afterMs: r.wait, state: { up: r.up } };
+      ids = [r.id];
+    }
+  } else if (ids.length < images.length) {
+    const stop = Math.min(images.length, ids.length + IMAGES_PER_STEP);
+    for (let i = ids.length; i < stop; i++) ids.push(await uploadImage(token, images[i], i + 1));
+    if (ids.length < images.length) return { kind: "wait", afterMs: 1000, state: { ids } };
   }
 
   // text is required unless media is provided; send it only when there is some.

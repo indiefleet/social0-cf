@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP } from "../../src/platforms/x";
+import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP, IMAGES_PER_STEP } from "../../src/platforms/x";
 import type { MediaRef, PlatformCtx } from "../../src/platforms/types";
 
 const ctx = (): PlatformCtx => ({
@@ -164,7 +164,9 @@ describe("docs conformance", () => {
       return Response.json({ data: { id: "7" } }, { status: 201 });
     });
     const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 10));
-    expect(await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} })).toMatchObject({ kind: "done" });
+    let step = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} });
+    while (step.kind === "wait") step = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: step.state });
+    expect(step).toMatchObject({ kind: "done" });
     expect(body.media.media_ids).toHaveLength(20);
     expect(x.limits.maxImages).toBe(20);
     const r = await x.publish(ctx(), { text: "too many", media: [...imgs, media("image/jpeg", 10)], options: {}, state: {} });
@@ -213,5 +215,25 @@ describe("no double posts", () => {
   it("a 5xx during media upload stays retryable (nothing was posted yet)", async () => {
     vi.stubGlobal("fetch", async () => Response.json({}, { status: 503 }));
     expect(await x.publish(ctx(), { text: "pic", media: [media("image/png", 10)], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
+  });
+});
+
+describe("subrequest budget", () => {
+  it("uploads many images across steps and resumes from the saved ids", async () => {
+    let n = 0;
+    let body: any;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/media/upload")) return Response.json({ data: { id: `m${++n}` } });
+      body = JSON.parse(init!.body as string);
+      return Response.json({ data: { id: "7" } }, { status: 201 });
+    });
+    const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 10));
+    const first = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} });
+    if (first.kind !== "wait") throw new Error(`expected wait, got ${first.kind}`);
+    const ids = first.state.ids as string[];
+    expect(ids).toHaveLength(IMAGES_PER_STEP);
+    const second = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: { ids } });
+    expect(second).toMatchObject({ kind: "done" });
+    expect(body.media.media_ids).toEqual(Array.from({ length: 20 }, (_, i) => `m${i + 1}`));
   });
 });

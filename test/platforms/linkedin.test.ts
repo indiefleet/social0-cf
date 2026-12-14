@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { linkedin, escapeCommentary, mapLinkedInError, planParts, PARTS_PER_STEP } from "../../src/platforms/linkedin";
+import { linkedin, escapeCommentary, mapLinkedInError, planParts, PARTS_PER_STEP, IMAGES_PER_STEP } from "../../src/platforms/linkedin";
 import type { MediaRef, PlatformCtx } from "../../src/platforms/types";
 
 const ctx = (): PlatformCtx => ({
@@ -194,5 +194,27 @@ describe("no double posts", () => {
   it("a 5xx during image upload stays retryable (nothing was posted yet)", async () => {
     vi.stubGlobal("fetch", async () => Response.json({}, { status: 503 }));
     expect(await linkedin.publish(ctx(), { text: "p", media: [media("image/png", 5)], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
+  });
+});
+
+describe("subrequest budget", () => {
+  it("uploads many images across steps and resumes from the saved urns", async () => {
+    let n = 0;
+    let post: any;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("/rest/images")) return Response.json({ value: { uploadUrl: "https://up/x", image: `urn:li:image:${++n}` } });
+      if (url === "https://up/x") return new Response(null, { status: 201 });
+      post = JSON.parse(init.body as string);
+      return new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:9" } });
+    });
+    const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 5));
+    const first = await linkedin.publish(ctx(), { text: "p", media: imgs, options: {}, state: {} });
+    if (first.kind !== "wait") throw new Error(`expected wait, got ${first.kind}`);
+    const saved = first.state.images as string[];
+    expect(saved).toHaveLength(IMAGES_PER_STEP);
+    expect(n).toBe(IMAGES_PER_STEP);
+    const second = await linkedin.publish(ctx(), { text: "p", media: imgs, options: {}, state: { images: saved } });
+    expect(second).toMatchObject({ kind: "done" });
+    expect(post.content.multiImage.images.map((i: { id: string }) => i.id)).toEqual(Array.from({ length: 20 }, (_, i) => `urn:li:image:${i + 1}`));
   });
 });
