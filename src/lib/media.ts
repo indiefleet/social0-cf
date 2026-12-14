@@ -37,11 +37,22 @@ export function checkUpload(mime: string, size: number): string | null {
   return null;
 }
 
-/** Stream a request body into R2 without buffering it. */
-export async function putStream(env: Env, key: string, body: ReadableStream, size: number, mime: string) {
+/**
+ * Stream a request body into R2 without buffering it. With `createOnly`, the write
+ * happens only if nothing is stored at `key` yet, and null comes back otherwise.
+ */
+export async function putStream(env: Env, key: string, body: ReadableStream, size: number, mime: string, opts: { createOnly?: boolean } = {}) {
   const fl = new FixedLengthStream(size);
   const pipe = body.pipeTo(fl.writable);
-  const obj = await env.MEDIA.put(key, fl.readable, { httpMetadata: { contentType: mime } });
+  const obj = await env.MEDIA.put(key, fl.readable, {
+    httpMetadata: { contentType: mime },
+    ...(opts.createOnly ? { onlyIf: { etagDoesNotMatch: "*" } } : {}),
+  });
+  if (!obj) {
+    // Refused: R2 may not have read the body, so don't wait on the pipe; just drop it.
+    pipe.catch(() => {});
+    return null;
+  }
   await pipe;
   return obj;
 }
@@ -83,6 +94,7 @@ export async function serveMedia(env: Env, req: Request, id: string): Promise<Re
     return new Response("Link expired", { status: 403 });
   const row = await env.DB.prepare("SELECT r2_key, mime FROM media WHERE id = ?").bind(id).first<{ r2_key: string; mime: string }>();
   if (!row) return new Response("Not found", { status: 404 });
+  const ranged = req.headers.has("range");
   const obj = await env.MEDIA.get(row.r2_key, { range: req.headers, onlyIf: req.headers });
   if (!obj) return new Response("Not found", { status: 404 });
   const h = new Headers();
@@ -92,9 +104,12 @@ export async function serveMedia(env: Env, req: Request, id: string): Promise<Re
   h.set("accept-ranges", "bytes");
   h.set("cache-control", "private, max-age=3600");
   if (!("body" in obj)) return new Response(null, { status: 304, headers: h });
-  if (obj.range && "offset" in obj.range) {
-    const start = obj.range.offset ?? 0;
-    const len = obj.range.length ?? obj.size - start;
+  // R2 reports a range on every GET (the whole object when none was asked for),
+  // so only answer 206 when the client asked for a range and got part of the file.
+  const r = obj.range && "offset" in obj.range ? obj.range : null;
+  const start = r?.offset ?? 0;
+  const len = r?.length ?? obj.size - start;
+  if (ranged && (start > 0 || len < obj.size)) {
     h.set("content-range", `bytes ${start}-${start + len - 1}/${obj.size}`);
     h.set("content-length", String(len));
     return new Response(req.method === "HEAD" ? null : obj.body, { status: 206, headers: h });

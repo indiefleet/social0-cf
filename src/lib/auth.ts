@@ -52,16 +52,65 @@ export async function verifyApiKey(env: Env, authHeader: string | null): Promise
   return true;
 }
 
-// Login brute-force guard: per-IP failures in memory (best effort per isolate) plus a fixed delay.
-const failures = new Map<string, { n: number; until: number }>();
+// Login brute-force guard: per-client attempts in memory (best effort per isolate) plus a fixed delay on failure.
+const LOGIN_MAX_ATTEMPTS = 10;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+/** Bounds the map so a flood of distinct clients can't grow isolate memory without limit. */
+const LOGIN_MAX_TRACKED = 10_000;
+const attempts = new Map<string, { n: number; until: number }>();
 
-export function loginBlocked(ip: string): boolean {
-  const f = failures.get(ip);
-  return !!f && f.n >= 10 && f.until > Date.now();
+/**
+ * The key attempts are counted under. An IPv6 client is normally handed a whole /64,
+ * so counting per address would give it 2^64 fresh budgets.
+ */
+export function loginClientKey(ip: string): string {
+  const v = ip.trim().toLowerCase();
+  if (!v.includes(":")) return v;
+  const mapped = v.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) return mapped[1];
+  const halves = v.split("::");
+  if (halves.length > 2) return v;
+  const groups = (s: string) => (s ? s.split(":") : []);
+  // An embedded dotted IPv4 tail fills two groups.
+  const width = (gs: string[]) => gs.reduce((n, g) => n + (g.includes(".") ? 2 : 1), 0);
+  const head = groups(halves[0]);
+  const tail = groups(halves[1] ?? "");
+  const all = halves.length === 2 ? [...head, ...Array<string>(Math.max(0, 8 - width(head) - width(tail))).fill("0"), ...tail] : head;
+  if (all.length < 4 || !all.slice(0, 4).every((g) => /^[0-9a-f]{1,4}$/.test(g))) return v;
+  return `${all.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
 }
 
-export function noteLoginFailure(ip: string) {
-  const f = failures.get(ip);
-  const n = f && f.until > Date.now() ? f.n + 1 : 1;
-  failures.set(ip, { n, until: Date.now() + 15 * 60 * 1000 });
+function pruneAttempts(now: number) {
+  if (attempts.size < LOGIN_MAX_TRACKED) return;
+  for (const [k, f] of attempts) if (f.until <= now) attempts.delete(k);
+  // Still full of live entries: drop the oldest (Map keeps insertion order).
+  for (const k of attempts.keys()) {
+    if (attempts.size < LOGIN_MAX_TRACKED) break;
+    attempts.delete(k);
+  }
+}
+
+/**
+ * Reserves one login attempt for this client, or returns false once its budget is spent.
+ * The check and the count happen in one synchronous step, so a burst of parallel
+ * requests can't all pass the check before any failure is recorded.
+ */
+export function takeLoginAttempt(ip: string, now = Date.now()): boolean {
+  const key = loginClientKey(ip);
+  const f = attempts.get(key);
+  if (f && f.until > now) {
+    if (f.n >= LOGIN_MAX_ATTEMPTS) return false;
+    f.n++;
+    f.until = now + LOGIN_WINDOW_MS;
+    return true;
+  }
+  if (f) attempts.delete(key);
+  pruneAttempts(now);
+  attempts.set(key, { n: 1, until: now + LOGIN_WINDOW_MS });
+  return true;
+}
+
+/** A correct password clears the client's count. */
+export function loginSucceeded(ip: string) {
+  attempts.delete(loginClientKey(ip));
 }
