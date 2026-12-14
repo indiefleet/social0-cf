@@ -1,7 +1,7 @@
 import type { Platform, ConnectedAccount, MediaRef } from "./types";
-import { containerStep, graph, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
+import { GRAPH_VERSION, containerStep, graph, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
 
-const BASE = "https://graph.instagram.com/v21.0";
+const BASE = `https://graph.instagram.com/${GRAPH_VERSION}`;
 const isVideo = (m: MediaRef) => m.mime.startsWith("video/");
 const expiry = (s?: number) => Date.now() + (s ?? 60 * 24 * 3600) * 1000;
 
@@ -19,7 +19,7 @@ export function instagramCollaborators(raw: unknown): string[] | undefined {
   return names.length ? names : undefined;
 }
 
-type IgOptions = { collaborators?: unknown; coverImageUrl?: string; isTrialReel?: boolean; firstComment?: string };
+type IgOptions = { collaborators?: unknown; coverImageUrl?: unknown; isTrialReel?: unknown; firstComment?: unknown };
 
 /** Image post, Reel (any single video) or a carousel of up to 10 mixed items. */
 export function instagramPlan(text: string, media: MediaRef[], o: IgOptions = {}): ContainerPlan {
@@ -40,7 +40,7 @@ export function instagramPlan(text: string, media: MediaRef[], o: IgOptions = {}
         video_url: m.url,
         caption,
         collaborators,
-        cover_url: o.coverImageUrl || undefined,
+        cover_url: typeof o.coverImageUrl === "string" && o.coverImageUrl ? o.coverImageUrl : undefined,
         // Trial reel: shown to non-followers first.
         share_to_feed: o.isTrialReel === true ? false : undefined,
       }),
@@ -63,7 +63,8 @@ export const instagram: Platform = {
       u.search = new URLSearchParams({
         client_id: app.appId,
         redirect_uri: redirectUri,
-        scope: "instagram_business_basic,instagram_business_content_publish",
+        // manage_comments: POST /{media-id}/comments, used for the optional first comment.
+        scope: "instagram_business_basic,instagram_business_content_publish,instagram_business_manage_comments",
         response_type: "code",
         state,
       }).toString();
@@ -116,9 +117,14 @@ export const instagram: Platform = {
     if (input.media.length === 0) {
       return { kind: "error", message: "Instagram requires at least one image or video.", retryable: false };
     }
-    const o = (input.options.instagram ?? {}) as IgOptions;
+    // The runner already narrows options to this platform's entry.
+    const o = input.options as IgOptions;
     const token = ctx.account.tokens.accessToken;
-    const firstComment = o.firstComment?.trim();
+    const firstComment = typeof o.firstComment === "string" ? o.firstComment.trim() : "";
+    const profileUrl = () => {
+      const u = ctx.account.username;
+      return u ? `https://www.instagram.com/${u.replace(/^@/, "")}/` : null;
+    };
     return containerStep(
       {
         label: "Instagram",
@@ -129,13 +135,13 @@ export const instagram: Platform = {
         publishPath: "media_publish",
         statusField: "status_code",
         bearer: true,
+        republishReturnsExisting: false,
         async permalink(id) {
           const r = await graph(`${BASE}/${encodeURIComponent(id)}?fields=permalink`, { token, bearer: true });
           const p = typeof r.data?.permalink === "string" ? r.data.permalink.trim() : "";
-          if (/^https:\/\//i.test(p)) return p;
-          const u = ctx.account.username;
-          return u ? `https://www.instagram.com/${u.replace(/^@/, "")}/` : null;
+          return /^https:\/\//i.test(p) ? p : profileUrl();
         },
+        profileUrl,
         afterPublish: firstComment
           ? (id) => graph(`${BASE}/${id}/comments`, { token, bearer: true, body: { message: firstComment.slice(0, 2200) } })
           : undefined,

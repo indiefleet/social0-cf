@@ -1,7 +1,7 @@
 import type { Platform, ConnectedAccount, StepResult } from "./types";
-import { failFrom, graph, mapMetaError } from "./meta-common";
+import { GRAPH_VERSION, failFrom, graph, mapMetaError, publishFailFrom } from "./meta-common";
 
-const V = "v21.0";
+const V = GRAPH_VERSION;
 const BASE = `https://graph.facebook.com/${V}`;
 const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
 
@@ -72,10 +72,11 @@ export const facebook: Platform = {
       } else if (video) {
         res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
       } else {
-        const link = typeof input.options.facebook === "object" && input.options.facebook ? (input.options.facebook as { link?: string }).link : undefined;
+        // The runner already narrows options to this platform's entry.
+        const link = typeof input.options.link === "string" && /^https?:\/\//i.test(input.options.link.trim()) ? input.options.link.trim() : undefined;
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link: link || undefined } });
       }
-      if (!res.ok) return failFrom(res.status, res.data);
+      if (!res.ok) return publishFailFrom(res.status, res.data);
       const postId = facebookPostId(pageId, res.data);
       if (!postId) return { kind: "error", message: "Facebook returned no post id", retryable: false };
 

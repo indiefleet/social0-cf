@@ -36,6 +36,7 @@ describe("readStatus (status_code)", () => {
   const g = (data: any, ok = true, status = 200) => ({ ok, status, data });
   it("maps states", () => {
     expect(readStatus("Instagram", "status_code", g({ status_code: "FINISHED" }))).toBe("ready");
+    expect(readStatus("Instagram", "status_code", g({ status_code: "PUBLISHED" }))).toBe("published");
     expect(readStatus("Instagram", "status_code", g({ status_code: "IN_PROGRESS" }))).toBe("pending");
     expect(readStatus("Instagram", "status_code", g({ status_code: "ERROR" }))).toHaveProperty("error");
     expect(readStatus("Instagram", "status_code", g({}, false, 500))).toBe("pending");
@@ -57,13 +58,34 @@ describe("instagram publish", () => {
     );
     expect(r).toMatchObject({ kind: "wait", state: { phase: "main", id: "c9" } });
     const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://graph.instagram.com/v21.0/77/media");
+    expect(url).toBe("https://graph.instagram.com/v26.0/77/media");
     expect((init.headers as any).Authorization).toBe("Bearer tok");
     expect(JSON.parse(init.body as string)).toMatchObject({ media_type: "REELS", caption: "cap" });
+  });
+  it("reads its options from the platform entry the runner passes (first comment, collaborators)", async () => {
+    const f = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.includes("media_publish")) return new Response(JSON.stringify({ id: "m1" }));
+      if (url.includes("/comments")) return new Response(JSON.stringify({ id: "cm1" }));
+      if (url.includes("fields=permalink")) return new Response(JSON.stringify({ permalink: "https://www.instagram.com/p/x/" }));
+      if (url.includes("fields=status_code")) return new Response(JSON.stringify({ status_code: "FINISHED" }));
+      return new Response(JSON.stringify({ id: "c1" }));
+    });
+    vi.stubGlobal("fetch", f);
+    const ctx = { account: { platformUserId: "77", username: "me", tokens: { accessToken: "tok" } } } as any;
+    // delivery.ts passes options[platform], so this is the instagram entry itself.
+    const options = { firstComment: "first!", collaborators: ["@pal"] };
+    const s1 = await instagram.publish(ctx, { text: "cap", media: [media("image/jpeg")], options, state: {} });
+    expect(JSON.parse((f.mock.calls[0][1] as RequestInit).body as string).collaborators).toEqual(["pal"]);
+    const s2 = await instagram.publish(ctx, { text: "cap", media: [media("image/jpeg")], options, state: (s1 as any).state });
+    expect(s2).toMatchObject({ kind: "done", platformPostId: "m1" });
+    const comment = f.mock.calls.find((c) => String(c[0]).endsWith("/m1/comments"));
+    expect(JSON.parse((comment![1] as RequestInit).body as string)).toEqual({ message: "first!" });
   });
   it("declares the contract", () => {
     expect(instagram.limits).toEqual({ maxChars: 2200, maxImages: 10, allowsVideo: true, textOnly: false });
     const url = (instagram.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
     expect(url).toContain("instagram_business_content_publish");
+    // Needed for the first comment (POST /{media-id}/comments).
+    expect(url).toContain("instagram_business_manage_comments");
   });
 });

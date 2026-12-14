@@ -78,6 +78,10 @@ export const threads: Platform = {
   async publish(ctx, input) {
     if (!input.text.trim() && input.media.length === 0) return { kind: "error", message: "Threads post must have text, an image, or a video.", retryable: false };
     const token = ctx.account.tokens.accessToken;
+    const profileUrl = () => {
+      const u = ctx.account.username;
+      return u ? `https://www.threads.net/@${u.replace(/^@/, "")}` : null;
+    };
     return containerStep(
       {
         label: "Threads",
@@ -88,13 +92,14 @@ export const threads: Platform = {
         publishPath: "threads_publish",
         statusField: "status",
         bearer: false,
+        // https://developers.facebook.com/docs/threads/troubleshooting: re-publishing a PUBLISHED container returns the existing post.
+        republishReturnsExisting: true,
         async permalink(id) {
           const r = await graph(`${BASE}/${id}?fields=id,permalink`, { token });
           const p = typeof r.data?.permalink === "string" ? r.data.permalink.trim() : "";
-          if (/^https:\/\//i.test(p)) return p;
-          const u = ctx.account.username;
-          return u ? `https://www.threads.net/@${u.replace(/^@/, "")}` : null;
+          return /^https:\/\//i.test(p) ? p : profileUrl();
         },
+        profileUrl,
       },
       threadsPlan(input.text, input.media),
       input.state,

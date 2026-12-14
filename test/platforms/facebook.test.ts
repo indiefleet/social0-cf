@@ -20,7 +20,7 @@ describe("facebook publish", () => {
     vi.stubGlobal("fetch", f);
     const r = await facebook.publish(ctx, { text: "hello", media: [], options: {}, state: {} });
     expect(r).toEqual({ kind: "done", platformPostId: "P1_1", url: "https://www.facebook.com/P1/posts/1" });
-    expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v21.0/P1/feed");
+    expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v26.0/P1/feed");
   });
   it("multi photo: unpublished photos then attached_media", async () => {
     let n = 0;
@@ -49,6 +49,21 @@ describe("facebook publish", () => {
     expect(url).toContain("graph-video.facebook.com");
     expect(String(init.body)).toContain("file_url=");
   });
+  it("sends the link from the platform entry the runner passes", async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ id: "P1_1" })));
+    vi.stubGlobal("fetch", f);
+    await facebook.publish(ctx, { text: "read this", media: [], options: { link: "https://example.com/a" }, state: {} });
+    expect(JSON.parse((f.mock.calls[0] as any)[1].body)).toMatchObject({ message: "read this", link: "https://example.com/a" });
+  });
+  it("does not auto-retry a 5xx on the request that publishes (it may have posted)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "An unknown error occurred", code: 1 } }), { status: 500 })));
+    const r = await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+  });
+  it("still retries explicit throttling, which means nothing was posted", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "rate", code: 32 } }), { status: 400 })));
+    expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
+  });
   it("maps permission errors to reconnect", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "must be granted pages_manage_posts", code: 200 } }), { status: 403 })));
     expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", reconnect: true });
@@ -67,7 +82,7 @@ describe("facebook connect", () => {
   });
   it("uses versioned dialog URL and the matching scopes", () => {
     const url = (facebook.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
-    expect(url).toContain("facebook.com/v21.0/dialog/oauth");
+    expect(url).toContain("facebook.com/v26.0/dialog/oauth");
     expect(decodeURIComponent(url)).toContain("pages_show_list,pages_manage_posts,pages_read_engagement");
   });
 });

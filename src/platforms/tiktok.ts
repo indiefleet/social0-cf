@@ -3,20 +3,24 @@ import { truncate } from "./meta-common";
 
 const API = "https://open.tiktokapis.com/v2";
 const MB = 1024 * 1024;
-const MIN_CHUNK = 5 * MB;
 const CHUNK = 10 * MB;
 const MAX_CHUNKS = 1000;
-/** Chunk PUTs per alarm run; keeps well under the ~45 fetch budget. */
-const CHUNKS_PER_STEP = 20;
+/**
+ * Chunks per alarm run. Each costs two subrequests (ranged R2 read + PUT), and
+ * R2/D1 calls count toward the 50-subrequest Free limit as well as fetch().
+ */
+const CHUNKS_PER_STEP = 10;
 const MAX_POLLS = 120;
 
 /**
- * TikTok chunk rules: 5-64 MB each, the final chunk may absorb the remainder
- * (up to 128 MB), at most 1000 chunks. Videos under 5 MB go up whole.
- * Chunks are ~10 MB so one buffered chunk stays far below the 128 MB isolate.
+ * TikTok chunk rules (https://developers.tiktok.com/doc/content-posting-api-media-transfer-guide):
+ * 5-64 MB each, total = floor(size / chunk), the final chunk absorbs the
+ * remainder (up to 128 MB), 1-1000 chunks. Under 5 MB must go up whole; up to
+ * 64 MB may. Chunks are ~10 MB so one buffered chunk stays far below the
+ * 128 MB isolate, and anything under one chunk goes up whole.
  */
 export function planChunks(size: number): { chunkSize: number; total: number } {
-  if (size < MIN_CHUNK) return { chunkSize: size, total: 1 };
+  if (size < CHUNK) return { chunkSize: size, total: 1 };
   let chunkSize = CHUNK;
   while (Math.floor(size / chunkSize) > MAX_CHUNKS) chunkSize *= 2;
   return { chunkSize, total: Math.floor(size / chunkSize) };
@@ -28,13 +32,24 @@ export function chunkRange(size: number, chunkSize: number, total: number, i: nu
   return { start, end: i === total - 1 ? size - 1 : start + chunkSize - 1 };
 }
 
+const UNAUDITED = "unaudited_client_can_only_post_to_private_accounts";
+
+/** `fail_reason` values from https://developers.tiktok.com/doc/content-posting-api-reference-get-video-status */
 const FAIL_REASONS: Record<string, string> = {
-  picture_size_check_failed: "Video resolution doesn't meet TikTok's requirements. Use a vertical 9:16 video at 720x1280 or higher.",
-  video_size_check_failed: "Video file size exceeds TikTok's limit. Please use a smaller video.",
-  video_duration_check_failed: "Video duration doesn't meet TikTok's requirements (3 seconds minimum, 10 minutes maximum).",
-  video_format_check_failed: "Video format not supported by TikTok. Please use MP4 or MOV.",
-  spam: "TikTok flagged this post as spam. Try again later.",
+  file_format_check_failed: "Video format not supported by TikTok. Please use MP4, MOV or WebM.",
+  duration_check_failed: "Video duration doesn't meet TikTok's requirements for this account.",
+  frame_rate_check_failed: "Video frame rate doesn't meet TikTok's requirements.",
+  picture_size_check_failed: "Video resolution doesn't meet TikTok's requirements.",
+  internal: "TikTok had an internal error processing the video.",
+  publish_cancelled: "The post was cancelled on TikTok.",
+  auth_removed: "The TikTok account removed this app's access. Reconnect the account.",
+  spam_risk_too_many_posts: "TikTok's daily posting limit for this account was reached. Try again tomorrow.",
+  spam_risk_user_banned_from_posting: "TikTok is not letting this account post right now.",
+  spam_risk_text: "TikTok flagged the caption as spam. Edit it and try again.",
+  spam_risk: "TikTok flagged this post as spam. Try again later.",
 };
+/** Failures where nothing was posted and a fresh attempt can succeed. */
+const RETRYABLE_FAIL_REASONS = new Set(["internal"]);
 
 export function tiktokFailMessage(reason?: string): string {
   if (reason && FAIL_REASONS[reason]) return FAIL_REASONS[reason];
@@ -44,10 +59,10 @@ export function tiktokFailMessage(reason?: string): string {
 /** Map a TikTok API error object to a message and retry hints. */
 export function mapTikTokError(status: number, err: { code?: string; message?: string } | undefined): { message: string; retryable: boolean; reconnect: boolean } {
   const code = err?.code ?? "";
-  if (code === "unaudited_client_can_only_post_to_private_accounts") {
+  if (code === UNAUDITED) {
     return {
       message:
-        "TikTok only lets unaudited apps post privately. Set the privacy level to SELF_ONLY (Only me), or submit your TikTok app for audit to post publicly.",
+        "TikTok only lets unaudited apps post to private accounts. Make your TikTok account private and post as Only me (SELF_ONLY), or submit your TikTok app for audit to post publicly.",
       retryable: false,
       reconnect: false,
     };
@@ -107,6 +122,27 @@ async function tokenCall(app: Record<string, string>, extra: Record<string, stri
   return parseTikTokJson(await res.text());
 }
 
+/**
+ * TikTok wants the PKCE challenge as the HEX of SHA-256(verifier), not
+ * base64url as RFC 7636 says (https://developers.tiktok.com/doc/login-kit-desktop).
+ * We are handed the RFC form, which holds the same digest bytes.
+ */
+export function tiktokCodeChallenge(b64urlChallenge: string): string {
+  // 32 digest bytes = 43 unpadded base64url characters.
+  if (!/^[A-Za-z0-9_-]{43}$/.test(b64urlChallenge)) throw new Error("Expected an S256 PKCE challenge in base64url form.");
+  const b64 = b64urlChallenge.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  let hex = "";
+  for (let i = 0; i < bin.length; i++) hex += bin.charCodeAt(i).toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** Privacy level from the composer (`privacy`) or API callers (`privacyLevel`). */
+export function tiktokPrivacy(o: Record<string, unknown>): string {
+  const v = typeof o.privacy === "string" && o.privacy ? o.privacy : o.privacyLevel;
+  return typeof v === "string" && v ? v : "SELF_ONLY";
+}
+
 type UploadState = {
   phase?: "upload" | "status";
   publishId?: string;
@@ -117,6 +153,8 @@ type UploadState = {
   total?: number;
   next?: number;
   fails?: number;
+  /** Chunk whose last PUT failed without an answer (it may have landed). */
+  failedChunk?: number;
   n?: number;
 };
 
@@ -137,7 +175,7 @@ export const tiktok: Platform = {
         response_type: "code",
         redirect_uri: redirectUri,
         state,
-        code_challenge: codeChallenge,
+        code_challenge: tiktokCodeChallenge(codeChallenge),
         code_challenge_method: "S256",
       }).toString();
       return u.toString();
@@ -182,27 +220,34 @@ export const tiktok: Platform = {
               : "TikTok requires a video.",
           };
         }
-        const o = (input.options.tiktok ?? {}) as Record<string, unknown>;
+        // The runner already narrows options to this platform's entry.
+        const o = input.options;
         const creator = await tt("/post/publish/creator_info/query/", token, {});
         if (creator.status >= 400 || isErr(creator.data)) return apiError(creator.status, creator.data);
         const allowed: string[] = creator.data?.data?.privacy_level_options ?? [];
-        const privacy = typeof o.privacyLevel === "string" && o.privacyLevel ? o.privacyLevel : "SELF_ONLY";
+        const privacy = tiktokPrivacy(o);
         if (allowed.length && !allowed.includes(privacy)) {
           return { kind: "error", retryable: false, message: `TikTok does not allow privacy level ${privacy} for this account. Allowed: ${allowed.join(", ")}.` };
         }
         const { chunkSize, total } = planChunks(video.size);
-        const caption = truncate(input.text, 2200);
-        const init = await tt("/post/publish/video/init/", token, {
-          post_info: {
-            privacy_level: privacy,
-            title: typeof o.title === "string" && o.title.trim() ? o.title.trim().slice(0, 150) : caption || undefined,
-            description: typeof o.title === "string" && o.title.trim() && caption ? caption : undefined,
-            disable_comment: o.disableComment === true || undefined,
-            disable_duet: o.disableDuet === true || undefined,
-            disable_stitch: o.disableStitch === true || undefined,
-          },
-          source_info: { source: "FILE_UPLOAD", video_size: video.size, chunk_size: chunkSize, total_chunk_count: total },
-        });
+        // A video post has no description: `title` is the caption (up to 2200 UTF-16 units).
+        const caption = truncate(input.text, 2200) || (typeof o.title === "string" ? truncate(o.title, 2200) : "");
+        const initWith = (privacyLevel: string) =>
+          tt("/post/publish/video/init/", token, {
+            post_info: {
+              privacy_level: privacyLevel,
+              title: caption || undefined,
+              disable_comment: o.disableComment === true || undefined,
+              disable_duet: o.disableDuet === true || undefined,
+              disable_stitch: o.disableStitch === true || undefined,
+            },
+            source_info: { source: "FILE_UPLOAD", video_size: video.size, chunk_size: chunkSize, total_chunk_count: total },
+          });
+        let init = await initWith(privacy);
+        // Unaudited apps can only post privately; the composer promises "Only me" in that case.
+        if (init.data?.error?.code === UNAUDITED && privacy !== "SELF_ONLY" && (!allowed.length || allowed.includes("SELF_ONLY"))) {
+          init = await initWith("SELF_ONLY");
+        }
         const publishId = init.data?.data?.publish_id;
         const uploadUrl = init.data?.data?.upload_url;
         if (init.status >= 400 || isErr(init.data) || !publishId || !uploadUrl) return apiError(init.status, init.data);
@@ -231,22 +276,50 @@ export const tiktok: Platform = {
           }
           if (!res || res.status >= 500 || res.status === 429) {
             const fails = (st.fails ?? 0) + 1;
-            if (fails > 4) return { kind: "error", retryable: true, message: "TikTok upload kept failing. Try again." };
-            return { kind: "wait", afterMs: 5000, state: { ...st, next, fails } };
+            if (fails > 4) {
+              // A lost final chunk may still have completed the upload: never start over from there.
+              if (next === total - 1) return { kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } };
+              return { kind: "error", retryable: true, message: "TikTok upload kept failing. Try again." };
+            }
+            return { kind: "wait", afterMs: 5000, state: { ...st, next, fails, failedChunk: next } };
           }
           if (res.status !== 201 && res.status !== 206 && res.status !== 200) {
-            return { kind: "error", retryable: false, message: `TikTok rejected an upload chunk (HTTP ${res.status}).` };
+            // The final chunk may have landed before its response was lost: TikTok then refuses the
+            // re-send, and the post is already processing. Check its status instead of starting over.
+            if (next === total - 1 && st.failedChunk === next) return { kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } };
+            // Expired URL (403), lost upload task (404) or out-of-sync range (416): nothing was
+            // posted, so a fresh init is safe. Anything else is a request we got wrong.
+            const restart = res.status === 403 || res.status === 404 || res.status === 416;
+            return { kind: "error", retryable: restart, message: `TikTok rejected an upload chunk (HTTP ${res.status}).` };
           }
         }
         if (next < total) return { kind: "wait", afterMs: 200, state: { ...st, next, fails: 0 } };
         return { kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } };
       }
 
-      const r = await tt("/post/publish/status/fetch/", token, { publish_id: st.publishId });
-      if (r.status >= 500) return poll(st);
+      // From here on the video is with TikTok. A retryable error would make the runner
+      // start over and upload it a second time, so transient trouble keeps polling.
+      let r: { status: number; data: any };
+      try {
+        r = await tt("/post/publish/status/fetch/", token, { publish_id: st.publishId });
+      } catch {
+        return poll(st);
+      }
       const status: string | undefined = r.data?.data?.status;
-      if (status === "FAILED") return { kind: "error", retryable: false, message: tiktokFailMessage(r.data?.data?.fail_reason) };
-      if (r.status >= 400 || isErr(r.data)) return apiError(r.status, r.data);
+      if (status === "FAILED") {
+        const reason: string | undefined = r.data?.data?.fail_reason;
+        return {
+          kind: "error",
+          retryable: !!reason && RETRYABLE_FAIL_REASONS.has(reason),
+          reconnect: reason === "auth_removed",
+          message: tiktokFailMessage(reason),
+        };
+      }
+      if (r.status >= 400 || isErr(r.data)) {
+        const e = mapTikTokError(r.status, r.data?.error);
+        if (e.retryable) return poll(st);
+        return { kind: "error", ...e, retryable: false };
+      }
       if (status === "PUBLISH_COMPLETE") {
         const ids = r.data?.data?.publicaly_available_post_id;
         const id = Array.isArray(ids) ? ids[0] : ids;

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { threads, threadsPlan } from "../../src/platforms/threads";
-import { containerStep, mapMetaError, truncate, type ContainerApi } from "../../src/platforms/meta-common";
+import { MAX_POLLS, containerStep, mapMetaError, pollDelay, publishFailFrom, readStatus, truncate, type ContainerApi } from "../../src/platforms/meta-common";
 import type { MediaRef } from "../../src/platforms/types";
 
 const media = (mime: string, n = 1): MediaRef => ({ id: `m${n}`, mime, size: 1, filename: "f", url: `https://x/${n}`, open: async () => new ReadableStream() });
@@ -52,7 +52,7 @@ describe("threadsPlan", () => {
 
 const api = (): ContainerApi => ({
   label: "Threads", base: "https://g/v1", userId: "u1", token: "tok", createPath: "threads", publishPath: "threads_publish",
-  statusField: "status", bearer: false, permalink: async () => "https://p/1",
+  statusField: "status", bearer: false, republishReturnsExisting: true, permalink: async () => "https://p/1", profileUrl: () => "https://prof",
 });
 
 describe("containerStep state machine", () => {
@@ -79,7 +79,7 @@ describe("containerStep state machine", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json({ status: "ERROR", error_message: "bad codec" })));
     expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false });
     vi.stubGlobal("fetch", vi.fn(async () => json({ status: "IN_PROGRESS" })));
-    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", n: 120 })).toMatchObject({ kind: "error" });
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", n: MAX_POLLS })).toMatchObject({ kind: "error" });
   });
 
   it("carousel: children first, then waits for all, then main container", async () => {
@@ -95,12 +95,79 @@ describe("containerStep state machine", () => {
     expect(s2).toMatchObject({ kind: "wait", state: { phase: "main", id: "id3" } });
   });
 
-  it("does not auto-retry once the publish request was sent", async () => {
+  it("never hands a lost publish back to the runner (which would rebuild containers and post twice)", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url.includes("threads_publish")) throw new Error("boom");
       return json({ status: "FINISHED" });
     }));
+    const r = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" });
+    // Same container, re-checked on the next step.
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "main", id: "c1", tries: 1 } });
+  });
+
+  it("does not retry a 5xx publish as a fresh run either", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("threads_publish") ? json({ error: { message: "Service unavailable", code: 2 } }, 503) : json({ status: "FINISHED" })));
+    const r = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" });
+    expect(r).toMatchObject({ kind: "wait", state: { id: "c1", tries: 1 } });
+    const last = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", tries: 2 });
+    expect(last).toMatchObject({ kind: "error", retryable: false });
+    expect((last as any).message).toContain("may have been posted");
+  });
+
+  it("re-publishes a container found PUBLISHED when the platform returns the existing post (Threads)", async () => {
+    const f = vi.fn(async (url: string) => (url.includes("threads_publish") ? json({ id: "post1" }) : json({ status: "PUBLISHED" })));
+    vi.stubGlobal("fetch", f);
+    const r = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", tries: 1 });
+    expect(r).toEqual({ kind: "done", platformPostId: "post1", url: "https://p/1" });
+  });
+
+  it("reports done without publishing again when a PUBLISHED container can't be re-published safely", async () => {
+    const f = vi.fn(async (_url: string) => json({ status_code: "PUBLISHED" }));
+    vi.stubGlobal("fetch", f);
+    const ig = { ...api(), statusField: "status_code" as const, republishReturnsExisting: false };
+    const r = await containerStep(ig, threadsPlan("x", []), { phase: "main", id: "c1", tries: 1 });
+    expect(r).toEqual({ kind: "done", platformPostId: "container:c1", url: "https://prof" });
+    expect(f.mock.calls.some((c) => String(c[0]).includes("publish"))).toBe(false);
+  });
+
+  it("keeps explicit permission errors on publish final and non-retryable", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("threads_publish") ? json({ error: { message: "x", code: 10 } }, 403) : json({ status: "FINISHED" })));
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false, reconnect: true });
+  });
+
+  it("stops polling a container on a permanent error instead of waiting out the timeout", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: { message: "Unsupported get request", code: 100 } }, 400)));
     expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false });
+    expect(readStatus("T", "status", { ok: false, status: 400, data: { error: { code: 4 } } })).toBe("pending");
+  });
+
+  it("backs polling off toward Meta's once-a-minute guidance", () => {
+    expect(pollDelay(0)).toBe(5000);
+    expect(pollDelay(100)).toBe(30_000);
+    let total = 0;
+    for (let i = 0; i < MAX_POLLS; i++) total += pollDelay(i);
+    expect(total).toBeGreaterThan(10 * 60_000);
+    expect(total).toBeLessThan(30 * 60_000);
+  });
+
+  it("polls only carousel items that are not ready yet", async () => {
+    const f = vi.fn(async (url: string) => json({ status: url.includes("/a?") ? "FINISHED" : "IN_PROGRESS" }));
+    vi.stubGlobal("fetch", f);
+    const plan = threadsPlan("c", [media("image/png", 1), media("image/png", 2)]);
+    const s1 = await containerStep(api(), plan, { phase: "children", ids: ["a", "b"], n: 0 });
+    expect(s1).toMatchObject({ kind: "wait", state: { ready: ["a"] } });
+    f.mockClear();
+    await containerStep(api(), plan, (s1 as any).state);
+    expect(f.mock.calls.map((c) => String(c[0]).split("?")[0])).toEqual(["https://g/v1/b"]);
+  });
+});
+
+describe("publishFailFrom", () => {
+  it("keeps throttling retryable but not a 5xx that may have posted", () => {
+    expect(publishFailFrom(400, { error: { code: 4, message: "limit" } })).toMatchObject({ retryable: true });
+    expect(publishFailFrom(500, { error: { code: 2, message: "oops" } })).toMatchObject({ retryable: false });
   });
 });
 
