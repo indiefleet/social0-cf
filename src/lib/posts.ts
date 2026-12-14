@@ -1,8 +1,8 @@
 import type { Env } from "../env";
 import { getPlatform } from "../platforms";
-import type { CreatePost, PostDTO } from "../shared/api";
-import { cancelDelivery, scheduleDelivery } from "../scheduler/delivery";
-import { addEvent, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, type PostRow } from "./store";
+import type { CreatePost, PostDTO, PostStatus } from "../shared/api";
+import { abandonDelivery, cancelDelivery, scheduleDelivery } from "../scheduler/delivery";
+import { addEvent, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, selectIn, type PostRow } from "./store";
 
 export class InputError extends Error {}
 
@@ -12,13 +12,7 @@ type AccountLite = { id: string; platform: string; status: string };
 export async function validatePost(env: Env, input: CreatePost): Promise<AccountLite[]> {
   if (!input.draft && !input.accountIds.length) throw new InputError("Pick at least one account.");
   const ids = [...new Set(input.accountIds)];
-  const accounts = ids.length
-    ? (
-        await env.DB.prepare(`SELECT id, platform, status FROM accounts WHERE id IN (${ids.map(() => "?").join(",")})`)
-          .bind(...ids)
-          .all<AccountLite>()
-      ).results
-    : [];
+  const accounts = await selectIn<AccountLite>(env, (q) => `SELECT id, platform, status FROM accounts WHERE id IN (${q})`, ids);
   if (accounts.length !== ids.length) throw new InputError("One of the accounts doesn't exist.");
   const media = await getMediaRows(env, input.mediaIds);
   if (media.length !== input.mediaIds.length) throw new InputError("One of the media files doesn't exist.");
@@ -68,16 +62,47 @@ export async function createPost(env: Env, input: CreatePost, base?: string): Pr
   }
   await env.DB.batch(stmts);
   await addEvent(env, id, input.draft ? "draft" : status, null);
-  if (!input.draft) for (const did of deliveryIds) await scheduleDelivery(env, did, runAt);
+  if (!input.draft) await armDeliveries(env, deliveryIds, runAt);
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
 }
 
-/** Edit a draft or a scheduled post: replace content and targets, re-arm the alarms. */
+/**
+ * Arm each delivery's alarm. One that can't be armed is marked failed, so the user sees it
+ * and can retry, instead of sitting in "pending" with no alarm forever.
+ */
+async function armDeliveries(env: Env, deliveryIds: string[], runAt: number): Promise<void> {
+  for (const id of deliveryIds) {
+    try {
+      await scheduleDelivery(env, id, runAt);
+    } catch (e) {
+      console.error(`Couldn't arm delivery ${id}: ${e instanceof Error ? e.message : String(e)}`);
+      await abandonDelivery(env, id, "Couldn't schedule this delivery. Use Retry to publish it now.");
+    }
+  }
+}
+
+/** Tidy up alarms whose deliveries are gone or failed in D1. Best effort: a stale alarm finds nothing to run and stops. */
+async function cancelQuietly(env: Env, deliveryIds: string[]): Promise<void> {
+  for (const id of deliveryIds) {
+    try {
+      await cancelDelivery(env, id);
+    } catch (e) {
+      console.error(`Couldn't cancel delivery ${id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+/**
+ * Edit a draft or a scheduled post in place: replace content and targets, re-arm the alarms.
+ * Accounts that already have the post (a partly published post rescheduled for a retry) keep
+ * their delivery and are never sent it again.
+ */
 export async function updatePost(env: Env, id: string, patch: Partial<CreatePost>, base?: string): Promise<PostDTO> {
   const post = await getPostRow(env, id);
   if (!post) throw new InputError("Post not found.");
   if (post.status !== "draft" && post.status !== "scheduled") throw new InputError("Only drafts and scheduled posts can be edited.");
   const old = await deliveriesFor(env, [id]);
+  if (old.some((d) => d.status === "running")) throw new InputError("This post is already publishing.");
   const merged: CreatePost = {
     text: patch.text ?? post.text,
     mediaIds: patch.mediaIds ?? JSON.parse(post.media_ids),
@@ -86,28 +111,62 @@ export async function updatePost(env: Env, id: string, patch: Partial<CreatePost
     scheduledAt: patch.scheduledAt !== undefined ? patch.scheduledAt : post.scheduled_at,
     draft: patch.draft ?? post.status === "draft",
   };
-  await validatePost(env, merged);
-  for (const d of old) await cancelDelivery(env, d.id);
-  await env.DB.prepare("DELETE FROM deliveries WHERE post_id = ?").bind(id).run();
-  await env.DB.prepare("DELETE FROM posts WHERE id = ?").bind(id).run();
-  // Recreate under the same id so links and the CLI keep working.
-  const fresh = await createPost(env, merged, base);
-  await env.DB.batch([
-    env.DB.prepare("UPDATE posts SET id = ?, created_at = ? WHERE id = ?").bind(id, post.created_at, fresh.id),
-    env.DB.prepare("UPDATE deliveries SET post_id = ? WHERE post_id = ?").bind(id, fresh.id),
-    env.DB.prepare("UPDATE events SET post_id = ? WHERE post_id = ?").bind(id, fresh.id),
+  const accounts = await validatePost(env, merged);
+
+  const t = Date.now();
+  const scheduled = !merged.draft && merged.scheduledAt != null && merged.scheduledAt > t;
+  const status: PostStatus = merged.draft ? "draft" : scheduled ? "scheduled" : "publishing";
+  const runAt = scheduled ? merged.scheduledAt! : t;
+  const reached = new Set(old.filter((d) => d.status === "published").map((d) => d.account_id));
+  const fresh = accounts.filter((a) => !reached.has(a.id)).map((a) => ({ id: crypto.randomUUID(), account: a }));
+  const replaced = old.filter((d) => d.status !== "published").map((d) => d.id);
+
+  // One transaction, every statement behind the same guard: the post is unchanged since we read
+  // it, still editable, and no delivery has started. Either all of it applies or none does, so a
+  // concurrent edit, an alarm that just fired, or a failure halfway can't lose or duplicate anything.
+  const guard = `EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ? AND status IN ('draft', 'scheduled'))
+    AND NOT EXISTS (SELECT 1 FROM deliveries WHERE post_id = ? AND status = 'running')`;
+  const g = [id, post.updated_at, id];
+  const results = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM deliveries WHERE post_id = ? AND status <> 'published' AND ${guard}`).bind(id, ...g),
+    ...fresh.map((f) =>
+      env.DB.prepare(
+        `INSERT INTO deliveries (id, post_id, account_id, platform, status, run_at, updated_at) SELECT ?, ?, ?, ?, 'pending', ?, ? WHERE ${guard}`,
+      ).bind(f.id, id, f.account.id, f.account.platform, runAt, t, ...g),
+    ),
+    env.DB.prepare(`UPDATE posts SET text = ?, media_ids = ?, options = ?, status = ?, scheduled_at = ?, updated_at = ? WHERE id = ? AND ${guard}`).bind(
+      merged.text,
+      JSON.stringify(merged.mediaIds),
+      JSON.stringify(merged.options ?? {}),
+      status,
+      merged.draft ? merged.scheduledAt : runAt,
+      // Strictly newer, so a second edit that read the same version can't pass the guard.
+      Math.max(t, post.updated_at + 1),
+      id,
+      ...g,
+    ),
   ]);
+  if (!results[results.length - 1].meta.changes)
+    throw new InputError("This post changed while you were editing it, or started publishing. Reload and try again.");
+
+  if (post.status === "scheduled") await cancelQuietly(env, replaced);
+  await addEvent(env, id, status, null);
+  if (!merged.draft) {
+    await armDeliveries(env, fresh.map((f) => f.id), runAt);
+    await refreshPostStatus(env, id);
+  }
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
 }
 
 export async function deletePost(env: Env, id: string): Promise<boolean> {
   const dels = await deliveriesFor(env, [id]);
-  for (const d of dels) if (d.status === "pending" || d.status === "running") await cancelDelivery(env, d.id);
   const r = await env.DB.batch([
     env.DB.prepare("DELETE FROM posts WHERE id = ?").bind(id),
     env.DB.prepare("DELETE FROM deliveries WHERE post_id = ?").bind(id),
     env.DB.prepare("DELETE FROM events WHERE post_id = ?").bind(id),
   ]);
+  // Rows first: an alarm that fires before its cancel lands finds nothing to publish and stops.
+  await cancelQuietly(env, dels.filter((d) => d.status === "pending" || d.status === "running").map((d) => d.id));
   return (r[0].meta.changes ?? 0) > 0;
 }
 
@@ -116,29 +175,66 @@ export async function publishExisting(env: Env, id: string, opts: { onlyFailed?:
   const post = await getPostRow(env, id);
   if (!post) throw new InputError("Post not found.");
   const dels = await deliveriesFor(env, [id]);
-  const targets = dels.filter((d) => (opts.onlyFailed ? d.status === "failed" : d.status !== "published"));
-  if (!targets.length) throw new InputError(opts.onlyFailed ? "Nothing failed." : "Nothing left to publish.");
+  // Running deliveries are mid-publish (uploading, processing or waiting to retry) and are left
+  // alone: restarting one could send the post twice.
+  const targets = dels.filter((d) => (opts.onlyFailed ? d.status === "failed" : d.status === "pending" || d.status === "failed"));
+  if (!targets.length) {
+    if (opts.onlyFailed) throw new InputError("Nothing failed.");
+    throw new InputError(dels.some((d) => d.status === "running") ? "This post is already publishing." : "Nothing left to publish.");
+  }
   if (!opts.onlyFailed)
     await validatePost(env, {
       text: post.text,
       mediaIds: JSON.parse(post.media_ids),
-      accountIds: dels.map((d) => d.account_id),
+      accountIds: targets.map((d) => d.account_id),
       scheduledAt: opts.at ?? null,
     });
-  const runAt = opts.at && opts.at > Date.now() ? opts.at : Date.now();
-  await env.DB.prepare("UPDATE posts SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ?")
-    .bind(runAt > Date.now() ? "scheduled" : "publishing", runAt, Date.now(), id)
-    .run();
-  for (const d of targets) {
-    await env.DB.prepare("UPDATE deliveries SET status = 'pending', attempts = 0, error = NULL, state = '{}', run_at = ?, updated_at = ? WHERE id = ?")
-      .bind(runAt, Date.now(), d.id)
-      .run();
-    await scheduleDelivery(env, d.id, runAt);
-  }
-  await addEvent(env, id, opts.onlyFailed ? "retry" : runAt > Date.now() ? "scheduled" : "publishing", null);
+  const t = Date.now();
+  const runAt = opts.at && opts.at > t ? opts.at : t;
+  const scheduled = runAt > t;
+  const results = await env.DB.batch([
+    // Only if it's still in the state we read: an alarm may have just claimed a pending delivery.
+    ...targets.map((d) =>
+      env.DB.prepare(
+        "UPDATE deliveries SET status = 'pending', attempts = 0, error = NULL, state = '{}', run_at = ?, updated_at = ? WHERE id = ? AND status = ?",
+      ).bind(runAt, t, d.id, d.status),
+    ),
+    env.DB.prepare("UPDATE posts SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ?").bind(scheduled ? "scheduled" : "publishing", runAt, t, id),
+  ]);
+  const reset = targets.filter((_, i) => results[i].meta.changes);
+  await addEvent(env, id, opts.onlyFailed ? "retry" : scheduled ? "scheduled" : "publishing", null);
+  await armDeliveries(env, reset.map((d) => d.id), runAt);
   await refreshPostStatus(env, id);
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
 }
+
+/**
+ * Remove an account. Its queued deliveries fail with "Account disconnected" (drafts just lose
+ * that target), their alarms are cancelled and the affected posts' statuses are re-derived.
+ */
+export async function disconnectAccount(env: Env, accountId: string): Promise<boolean> {
+  const open = await env.DB.prepare(
+    "SELECT d.id, d.post_id, p.status AS post_status FROM deliveries d JOIN posts p ON p.id = d.post_id WHERE d.account_id = ? AND d.status IN ('pending', 'running')",
+  )
+    .bind(accountId)
+    .all<{ id: string; post_id: string; post_status: PostStatus }>();
+  const r = await env.DB.batch([
+    env.DB.prepare("DELETE FROM deliveries WHERE account_id = ? AND status = 'pending' AND post_id IN (SELECT id FROM posts WHERE status = 'draft')").bind(
+      accountId,
+    ),
+    env.DB.prepare(
+      "UPDATE deliveries SET status = 'failed', error = 'Account disconnected', state = '{}', updated_at = ? WHERE account_id = ? AND status IN ('pending', 'running')",
+    ).bind(Date.now(), accountId),
+    env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
+  ]);
+  const queued = open.results.filter((d) => d.post_status !== "draft");
+  await cancelQuietly(env, queued.map((d) => d.id));
+  for (const postId of new Set(queued.map((d) => d.post_id))) await refreshPostStatus(env, postId);
+  return (r[2].meta.changes ?? 0) > 0;
+}
+
+const POST_STATUSES: readonly PostStatus[] = ["draft", "scheduled", "publishing", "published", "partial", "failed"];
+const isPostStatus = (s: string): s is PostStatus => (POST_STATUSES as readonly string[]).includes(s);
 
 export async function listPosts(
   env: Env,
@@ -147,7 +243,10 @@ export async function listPosts(
   const where: string[] = [];
   const args: unknown[] = [];
   if (q.status) {
-    const s = q.status === "failed" ? ["failed", "partial"] : q.status === "scheduled" ? ["scheduled", "publishing"] : q.status.split(",");
+    // Known values only: an arbitrary list would also run into D1's bound-parameter cap.
+    const s =
+      q.status === "failed" ? ["failed", "partial"] : q.status === "scheduled" ? ["scheduled", "publishing"] : [...new Set(q.status.split(","))].filter(isPostStatus);
+    if (!s.length) return { rows: [], total: 0 };
     where.push(`status IN (${s.map(() => "?").join(",")})`);
     args.push(...s);
   }

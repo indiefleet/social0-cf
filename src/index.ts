@@ -11,15 +11,26 @@ export { Delivery } from "./scheduler/delivery";
 
 const app = new Hono<{ Bindings: Env }>();
 
+/** The origin this isolate has already checked instance_url against. */
+let checkedOrigin: string | null = null;
+
+/**
+ * Remember our public URL so Durable Object alarms can build media links for platforms that pull
+ * by URL. Checked once per isolate and origin rather than with a D1 read on every request.
+ * Local dev only fills an empty setting, so `wrangler dev` never replaces the real URL.
+ */
+async function rememberOrigin(env: Env, origin: string): Promise<void> {
+  if (checkedOrigin === origin) return;
+  const stored = await getSetting(env, "instance_url");
+  if (stored !== origin && (!stored || !origin.startsWith("http://localhost"))) await setSetting(env, "instance_url", origin);
+  checkedOrigin = origin;
+}
+
 app.use("*", async (c, next) => {
   if (!c.env.ADMIN_PASSWORD || !c.env.ENCRYPTION_KEY)
     return c.text("Setup isn't finished: set the ADMIN_PASSWORD and ENCRYPTION_KEY secrets (npm run setup, or the Cloudflare dashboard > Settings > Variables).", 500);
   await ensureSchema(c.env.DB);
-  // Remember our public URL so Durable Object alarms can build media links for platforms that pull by URL.
-  const origin = new URL(c.req.url).origin;
-  if (!origin.startsWith("http://localhost") || !(await getSetting(c.env, "instance_url"))) {
-    if ((await getSetting(c.env, "instance_url")) !== origin) await setSetting(c.env, "instance_url", origin);
-  }
+  await rememberOrigin(c.env, new URL(c.req.url).origin);
   await next();
   c.header("x-content-type-options", "nosniff");
   c.header("referrer-policy", "same-origin");

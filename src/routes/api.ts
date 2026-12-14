@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Env } from "../env";
 import { checkPassword, clearCookie, createApiKey, loginBlocked, noteLoginFailure, sessionCookie, verifySession } from "../lib/auth";
 import { checkUpload, storeUpload } from "../lib/media";
-import { createPost, deletePost, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { createPost, deletePost, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
 import {
   accountDTO,
   deleteSetting,
@@ -20,7 +20,6 @@ import {
 import { PLATFORM_ORDER, getPlatform } from "../platforms";
 import type { ApiKeyDTO, Bootstrap, CreatePost, PlatformInfo } from "../shared/api";
 import { PLATFORM_NOTES } from "../shared/platform-notes";
-import { cancelDelivery } from "../scheduler/delivery";
 import { startOAuth } from "./oauth";
 
 export const api = new Hono<{ Bindings: Env }>();
@@ -154,13 +153,7 @@ api.post("/platforms/:id/connect", async (c) => {
 });
 
 api.delete("/accounts/:id", async (c) => {
-  const id = c.req.param("id");
-  const open = await c.env.DB.prepare("SELECT id FROM deliveries WHERE account_id = ? AND status IN ('pending','running')").bind(id).all<{ id: string }>();
-  for (const d of open.results) await cancelDelivery(c.env, d.id);
-  await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE deliveries SET status = 'failed', error = 'Account disconnected' WHERE account_id = ? AND status IN ('pending','running')").bind(id),
-    c.env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(id),
-  ]);
+  await disconnectAccount(c.env, c.req.param("id"));
   return c.body(null, 204);
 });
 
