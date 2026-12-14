@@ -11,7 +11,12 @@ import {
 const API = "https://api.linkedin.com";
 const VERSION = "202611";
 const MAX_CHARS = 3000;
-const MAX_IMAGES = 9;
+/** MultiImage posts take 2 to 20 images. */
+const MAX_IMAGES = 20;
+/** Images API formats. */
+const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif"]);
+/** Videos API format. */
+const VIDEO_MIME = "video/mp4";
 /** INIT + this many part PUTs + finalize stays well under the ~45 fetch budget of one step. */
 export const PARTS_PER_STEP = 30;
 const MAX_POLLS = 120;
@@ -35,7 +40,8 @@ export function mapLinkedInError(status: number, data: Json, what: string): Plat
   if (status === 401 || /EXPIRED_ACCESS_TOKEN|REVOKED_ACCESS_TOKEN|INVALID_ACCESS_TOKEN/.test(`${code} ${data.message ?? ""}`)) {
     return new PlatformError("LinkedIn rejected the access token (they last about 60 days). Reconnect the account.", false, true);
   }
-  if (status === 429 || status >= 500) return new PlatformError(`${what}: ${detail}`, true);
+  // 409: "A write conflict occurred. Retry the request."
+  if (status === 409 || status === 429 || status >= 500) return new PlatformError(`${what}: ${detail}`, true);
   if (status === 403) return new PlatformError(`${what}: ${detail}. Check that your LinkedIn app has the "Share on LinkedIn" product and the w_member_social scope.`);
   return new PlatformError(`${what}: ${detail}`);
 }
@@ -54,23 +60,37 @@ const headers = (token: string, json = true): Record<string, string> => ({
   ...(json ? { "content-type": "application/json" } : {}),
 });
 
+async function readBody(res: Response): Promise<Json> {
+  const text = await res.text().catch(() => "");
+  try {
+    return text ? (JSON.parse(text) as Json) : {};
+  } catch {
+    return { message: text.slice(0, 200) };
+  }
+}
+
 async function li(url: string, init: RequestInit, what: string): Promise<{ res: Response; data: Json }> {
   const res = await fetch(url, init);
-  const text = await res.text();
-  let data: Json = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { message: text.slice(0, 200) };
-  }
+  const data = await readBody(res);
   if (!res.ok) throw mapLinkedInError(res.status, data, what);
   return { res, data };
 }
 
-async function put(url: string, body: ReadableStream<Uint8Array>, size: number, mime: string, what: string): Promise<Response> {
+/**
+ * PUT bytes to an upload URL. Image uploads need the OAuth token; video part
+ * uploads must not send it (the URL is pre-signed).
+ */
+async function put(
+  url: string,
+  body: ReadableStream<Uint8Array>,
+  size: number,
+  mime: string,
+  what: string,
+  token?: string,
+): Promise<Response> {
   const res = await fetch(url, {
     method: "PUT",
-    headers: { "content-type": mime, "content-length": String(size) },
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "content-type": mime, "content-length": String(size) },
     body,
     duplex: "half",
   } as RequestInit);
@@ -91,7 +111,7 @@ async function uploadImage(token: string, owner: string, m: MediaRef): Promise<s
   );
   const { uploadUrl, image } = data.value ?? {};
   if (!uploadUrl || !image) throw new PlatformError("LinkedIn did not return an image upload URL.", true);
-  await put(uploadUrl, await m.open(), m.size, m.mime, "LinkedIn image upload");
+  await put(uploadUrl, await m.open(), m.size, m.mime, "LinkedIn image upload", token);
   return image;
 }
 
@@ -149,6 +169,29 @@ async function videoStep(token: string, owner: string, m: MediaRef, prev: VideoS
   return { wait: 5000, v: { ...v, polls: v.polls + 1 } };
 }
 
+// ---------- create the post ----------
+
+/**
+ * POST /rest/posts has no idempotency mechanism, so a create whose outcome is
+ * unknown (5xx, network error) must not go back to the runner as a retryable
+ * error: the retry would post a second copy. 409 and 429 mean the write was
+ * refused, so those stay retryable.
+ */
+async function createPost(token: string, body: string): Promise<{ res: Response; data: Json }> {
+  const unconfirmed = (why: string) =>
+    new PlatformError(`LinkedIn did not confirm the post (${why}). It may have been published: check your profile before retrying, so it isn't posted twice.`);
+  let res: Response;
+  try {
+    res = await fetch(`${API}/rest/posts`, { method: "POST", headers: headers(token), body });
+  } catch (e) {
+    throw unconfirmed(e instanceof Error ? e.message : "network error");
+  }
+  const data = await readBody(res);
+  if (res.status >= 500) throw unconfirmed(`HTTP ${res.status}${typeof data.message === "string" ? ` ${data.message}` : ""}`);
+  if (!res.ok) throw mapLinkedInError(res.status, data, "LinkedIn post failed");
+  return { res, data };
+}
+
 // ---------- platform ----------
 
 async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
@@ -160,6 +203,9 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
   if (videos.length && images.length) throw new PlatformError("LinkedIn cannot mix a video with images in one post.");
   if (videos.length > 1) throw new PlatformError("LinkedIn allows one video per post.");
   if (images.length > MAX_IMAGES) throw new PlatformError(`LinkedIn allows at most ${MAX_IMAGES} images per post.`);
+  const badImage = images.find((m) => !IMAGE_MIMES.has(m.mime));
+  if (badImage) throw new PlatformError(`LinkedIn accepts JPG, PNG and GIF images; ${badImage.filename || "an image"} is ${badImage.mime}.`);
+  if (videos.length && videos[0].mime !== VIDEO_MIME) throw new PlatformError(`LinkedIn accepts MP4 video only; this video is ${videos[0].mime}.`);
   if (input.text.length > MAX_CHARS) throw new PlatformError(`LinkedIn posts are limited to ${MAX_CHARS} characters.`);
 
   const st = input.state as { images?: string[]; video?: VideoState };
@@ -174,22 +220,17 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
     content = { media: { id: r.urn } };
   }
 
-  const { res, data } = await li(
-    `${API}/rest/posts`,
-    {
-      method: "POST",
-      headers: headers(token),
-      body: JSON.stringify({
-        author: owner,
-        commentary: escapeCommentary(input.text),
-        visibility: "PUBLIC",
-        distribution: { feedDistribution: "MAIN_FEED", targetEntities: [], thirdPartyDistributionChannels: [] },
-        ...(content && { content }),
-        lifecycleState: "PUBLISHED",
-        isReshareDisabledByAuthor: false,
-      }),
-    },
-    "LinkedIn post failed",
+  const { res, data } = await createPost(
+    token,
+    JSON.stringify({
+      author: owner,
+      commentary: escapeCommentary(input.text),
+      visibility: "PUBLIC",
+      distribution: { feedDistribution: "MAIN_FEED", targetEntities: [], thirdPartyDistributionChannels: [] },
+      ...(content && { content }),
+      lifecycleState: "PUBLISHED",
+      isReshareDisabledByAuthor: false,
+    }),
   );
   const urn = res.headers.get("x-restli-id") ?? res.headers.get("x-linkedin-id") ?? (data.id as string | undefined);
   if (!urn) return { kind: "done", platformPostId: "", url: null };
@@ -264,7 +305,8 @@ export const linkedin: Platform = {
     });
     const t = (await r.json().catch(() => ({}))) as Json;
     if (!r.ok || !t.access_token) {
-      throw new PlatformError(`LinkedIn token refresh failed: ${t.error_description ?? t.error ?? r.status}`, r.status >= 500, r.status < 500);
+      const transient = r.status === 429 || r.status >= 500;
+      throw new PlatformError(`LinkedIn token refresh failed: ${t.error_description ?? t.error ?? r.status}`, transient, !transient);
     }
     return {
       accessToken: t.access_token,

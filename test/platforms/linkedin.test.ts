@@ -97,7 +97,102 @@ describe("publish", () => {
 });
 
 describe("refresh", () => {
+  it("a 429 from the token endpoint is retryable, not a reconnect", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ error: "too_many_requests" }, { status: 429 }));
+    await expect(linkedin.refresh!({ app: { clientId: "i", clientSecret: "s" }, tokens: { accessToken: "a", refreshToken: "r" }, account: ctx().account })).rejects.toMatchObject({
+      retryable: true,
+      reconnect: false,
+    });
+  });
+  it("a 400 invalid refresh token means reconnect", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ error: "invalid_request" }, { status: 400 }));
+    await expect(linkedin.refresh!({ app: { clientId: "i", clientSecret: "s" }, tokens: { accessToken: "a", refreshToken: "r" }, account: ctx().account })).rejects.toMatchObject({
+      retryable: false,
+      reconnect: true,
+    });
+  });
+
   it("asks to reconnect when there is no refresh token", async () => {
     await expect(linkedin.refresh!({ app: {}, tokens: { accessToken: "a" }, account: ctx().account })).rejects.toMatchObject({ reconnect: true });
+  });
+});
+
+describe("docs conformance", () => {
+  it("image PUT to the uploadUrl carries the OAuth token", async () => {
+    let putHeaders: Record<string, string> = {};
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("/rest/images")) return Response.json({ value: { uploadUrl: "https://up/x", image: "urn:li:image:1" } });
+      if (url === "https://up/x") {
+        putHeaders = init.headers as Record<string, string>;
+        return new Response(null, { status: 201 });
+      }
+      return new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:2" } });
+    });
+    await linkedin.publish(ctx(), { text: "p", media: [media("image/png", 5)], options: {}, state: {} });
+    expect(putHeaders.authorization).toBe("Bearer tok");
+  });
+
+  it("video part PUTs do not carry the OAuth token", async () => {
+    const auths: Array<string | undefined> = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("initializeUpload"))
+        return Response.json({ value: { video: "urn:li:video:v", uploadToken: "", uploadInstructions: [{ uploadUrl: "https://up/1", firstByte: 0, lastByte: 9 }] } });
+      if (url.startsWith("https://up/")) {
+        auths.push((init.headers as Record<string, string>).authorization);
+        return new Response(null, { status: 200, headers: { etag: "e1" } });
+      }
+      if (url.includes("finalizeUpload")) return new Response(null, { status: 200 });
+      return Response.json({ status: "PROCESSING" });
+    });
+    await linkedin.publish(ctx(), { text: "v", media: [media("video/mp4", 10)], options: {}, state: {} });
+    expect(auths).toEqual([undefined]);
+  });
+
+  it("allows up to 20 images (MultiImage: 2 to 20)", () => {
+    expect(linkedin.limits.maxImages).toBe(20);
+  });
+
+  it("rejects image formats LinkedIn does not take (JPG, GIF, PNG only)", async () => {
+    const r = await linkedin.publish(ctx(), { text: "p", media: [media("image/webp", 5)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as { message: string }).message).toMatch(/WebP|JPG/i);
+  });
+
+  it("rejects non-MP4 video before uploading", async () => {
+    const r = await linkedin.publish(ctx(), { text: "v", media: [media("video/quicktime", 5)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as { message: string }).message).toMatch(/MP4/);
+  });
+
+  it("409 CONFLICT is retryable (documented: a write conflict occurred, retry)", () => {
+    expect(mapLinkedInError(409, {}, "x")).toMatchObject({ retryable: true, reconnect: false });
+  });
+});
+
+describe("no double posts", () => {
+  const post = () => linkedin.publish(ctx(), { text: "hi", media: [], options: {}, state: {} });
+
+  it("a 5xx on create post is not retried (LinkedIn may have created it)", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ message: "Internal Server Error" }, { status: 500 }));
+    const r = await post();
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as { message: string }).message).toMatch(/check/i);
+  });
+
+  it("a network error on create post is not retried", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("fetch failed");
+    });
+    expect(await post()).toMatchObject({ kind: "error", retryable: false });
+  });
+
+  it("429 on create post is still retryable", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ message: "Too many requests" }, { status: 429 }));
+    expect(await post()).toMatchObject({ kind: "error", retryable: true });
+  });
+
+  it("a 5xx during image upload stays retryable (nothing was posted yet)", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({}, { status: 503 }));
+    expect(await linkedin.publish(ctx(), { text: "p", media: [media("image/png", 5)], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
   });
 });
