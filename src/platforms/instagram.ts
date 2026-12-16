@@ -1,7 +1,7 @@
 import type { Platform, ConnectedAccount, MediaRef } from "./types";
-import { containerStep, graph, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
+import { containerStep, graph, GRAPH_VERSION, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
 
-const BASE = "https://graph.instagram.com/v21.0";
+const BASE = `https://graph.instagram.com/${GRAPH_VERSION}`;
 const isVideo = (m: MediaRef) => m.mime.startsWith("video/");
 const expiry = (s?: number) => Date.now() + (s ?? 60 * 24 * 3600) * 1000;
 
