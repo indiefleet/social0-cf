@@ -16,5 +16,7 @@
   "d1_databases": [{ "binding": "DB", "database_name": "social0" }],
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "social0-media" }],
   "durable_objects": { "bindings": [{ "name": "DELIVERY", "class_name": "Delivery" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Delivery"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Delivery"] }],
+  // Re-arms any scheduled post whose alarm went missing (src/scheduler/sweep.ts). Free plan: 5 crons.
+  "triggers": { "crons": ["*/15 * * * *"] }
 }

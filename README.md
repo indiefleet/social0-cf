@@ -12,7 +12,7 @@ This is the open-source, single-user edition of [Social0](https://social0.app). 
 
 - A composer with per-platform character counts, images and video up to 100 MB, and scheduling in your time zone.
 - Posts list, post detail with per-platform status, and retry for failed deliveries.
-- Durable scheduling: each delivery is a Durable Object alarm. Failures retry after 1, 5 and 20 minutes. Videos that need processing are polled until they're live.
+- Durable scheduling: each delivery is a Durable Object alarm. Failures retry after 1, 5 and 20 minutes. Videos that need processing are polled until they're live. A cron check every 15 minutes re-arms any delivery whose alarm went missing.
 - The Social0 CLI and MCP server work against your instance. Agents like Claude can draft and schedule for you.
 - Tokens are encrypted at rest (AES-GCM). There's one admin password, stored as a Worker secret.
 

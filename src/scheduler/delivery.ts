@@ -60,6 +60,23 @@ export class Delivery extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.max(runAt, Date.now()));
   }
 
+  /**
+   * Re-arm a delivery whose alarm went missing (see sweep.ts). A no-op when an alarm is set.
+   * Never resets saved progress: the step count, saved outcome and failure count are kept,
+   * and the delivery's own claim in D1 still guarantees it publishes at most once.
+   */
+  async ensureArmed(deliveryId: string): Promise<boolean> {
+    if ((await this.ctx.storage.getAlarm()) != null) return false;
+    const id = await this.ctx.storage.get<string>("id");
+    if (id && id !== deliveryId) return false;
+    if (!id) {
+      await this.ctx.storage.put("id", deliveryId);
+      await this.ctx.storage.put("steps", 0);
+    }
+    await this.ctx.storage.setAlarm(Date.now());
+    return true;
+  }
+
   async cancel(): Promise<void> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
