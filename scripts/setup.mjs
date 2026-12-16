@@ -1,13 +1,27 @@
 #!/usr/bin/env node
-// One-time setup from a terminal: deploys the Worker (wrangler creates the D1
-// database and R2 bucket for you), then sets the two secrets.
+// Guided setup from a terminal: deploys the Worker (wrangler creates the D1
+// database and R2 bucket for you), then sets the two secrets. Safe to run again:
+// an existing ENCRYPTION_KEY is never replaced, and an empty password keeps yours.
 // Usage: npm run setup
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline/promises";
+import { command, parseSecretNames, planSecrets } from "./setup-lib.mjs";
 
-const wrangler = (args, opts = {}) =>
-  spawnSync("npx", ["wrangler", ...args], { stdio: opts.input ? ["pipe", "inherit", "inherit"] : "inherit", input: opts.input, encoding: "utf8" });
+/** Run npm/npx. `input` is written to stdin (secrets go in this way, never as arguments). */
+function run(bin, args, { input, capture = false } = {}) {
+  const c = command(bin, args);
+  const r = spawnSync(c.file, c.args, {
+    shell: c.shell,
+    encoding: "utf8",
+    input,
+    stdio: [input !== undefined ? "pipe" : "inherit", capture ? "pipe" : "inherit", capture ? "pipe" : "inherit"],
+  });
+  if (r.error) console.error(`Couldn't start ${bin}: ${r.error.message}`);
+  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+const wrangler = (args, opts) => run("npx", ["wrangler", ...args], opts);
 
 function step(n, text) {
   console.log(`\n\x1b[32m${n}.\x1b[0m ${text}`);
@@ -17,27 +31,24 @@ async function main() {
   console.log("Social0 for Cloudflare: setup\n");
 
   step(1, "Checking you're logged in to Cloudflare");
-  const who = spawnSync("npx", ["wrangler", "whoami"], { encoding: "utf8" });
+  const who = wrangler(["whoami"], { capture: true });
   if (who.status !== 0 || /not authenticated/i.test(who.stdout + who.stderr)) {
     console.log("Opening the Cloudflare login…");
     if (wrangler(["login"]).status !== 0) process.exit(1);
   }
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  step(2, "Choose your admin password (at least 12 characters). Leave empty to generate one.");
-  let password = (await rl.question("Admin password: ")).trim();
+  step(2, "Choose your admin password (at least 12 characters). Leave empty to keep your current one, or to generate one on a first setup.");
+  const typedPassword = (await rl.question("Admin password: ")).trim();
   rl.close();
-  if (!password) {
-    password = randomBytes(15).toString("base64url");
-    console.log(`Generated password: \x1b[1m${password}\x1b[0m  (save it in your password manager now)`);
-  } else if (password.length < 12) {
+  if (typedPassword && typedPassword.length < 12) {
     console.error("That's too short. Run `npm run setup` again.");
     process.exit(1);
   }
 
   step(3, "Building and deploying (creates the D1 database `social0` and the R2 bucket `social0-media`)");
-  execFileSync("npm", ["run", "build"], { stdio: "inherit" });
-  const dep = spawnSync("npx", ["wrangler", "deploy"], { encoding: "utf8", stdio: ["inherit", "pipe", "pipe"] });
+  if (run("npm", ["run", "build"]).status !== 0) process.exit(1);
+  const dep = wrangler(["deploy"], { capture: true });
   process.stdout.write(dep.stdout);
   process.stderr.write(dep.stderr);
   if (dep.status !== 0) {
@@ -48,10 +59,30 @@ async function main() {
   const url = (dep.stdout.match(/https:\/\/[^\s]+\.workers\.dev/) ?? [])[0];
 
   step(4, "Saving secrets");
-  if (wrangler(["secret", "put", "ADMIN_PASSWORD"], { input: password }).status !== 0) process.exit(1);
-  const key = randomBytes(32).toString("base64");
-  if (wrangler(["secret", "put", "ENCRYPTION_KEY"], { input: key }).status !== 0) process.exit(1);
+  const listed = wrangler(["secret", "list", "--format", "json"], { capture: true });
+  const plan = planSecrets({ existing: listed.status === 0 ? parseSecretNames(listed.stdout) : null, typedPassword });
+  if (!plan.ok) {
+    process.stderr.write(listed.stderr);
+    console.error(
+      "\nCouldn't read the Worker's current secrets, so none were changed (replacing an existing ENCRYPTION_KEY would lock you out of your connected accounts). Run `npm run setup` again.",
+    );
+    process.exit(1);
+  }
 
+  let generated = null;
+  if (plan.password !== "keep") {
+    const password = plan.password === "typed" ? typedPassword : (generated = randomBytes(15).toString("base64url"));
+    if (wrangler(["secret", "put", "ADMIN_PASSWORD"], { input: password }).status !== 0) process.exit(1);
+  } else {
+    console.log("Keeping your current admin password.");
+  }
+  if (plan.encryptionKey === "generate") {
+    if (wrangler(["secret", "put", "ENCRYPTION_KEY"], { input: randomBytes(32).toString("base64") }).status !== 0) process.exit(1);
+  } else {
+    console.log("Keeping your existing ENCRYPTION_KEY (replacing it would make your connected accounts unreadable).");
+  }
+
+  if (generated) console.log(`\nGenerated admin password: \x1b[1m${generated}\x1b[0m  (save it in your password manager now)`);
   console.log(`\n\x1b[32mDone.\x1b[0m Open ${url ?? "your workers.dev URL"} and sign in with your admin password.`);
   console.log("Next: Connections > Bluesky takes 2 minutes. Guides: https://docs.social0.app/self-host");
   console.log("Update later with: git pull && npm install && npm run deploy");

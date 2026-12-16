@@ -38,7 +38,7 @@ npm install
 npm run setup
 ```
 
-`npm run setup` logs you in to Cloudflare, asks for an admin password (or generates one), deploys, and sets both secrets.
+`npm run setup` logs you in to Cloudflare, asks for an admin password (or generates one), deploys, and sets both secrets. It works on macOS, Linux and Windows, and it's safe to run again: it never replaces an existing `ENCRYPTION_KEY`, and leaving the password empty keeps your current one.
 
 **R2 note:** Cloudflare asks you to enable R2 once per account (Dashboard > R2). That needs a card on file, but the free tier (10 GB storage) is $0.
 
