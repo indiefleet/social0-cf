@@ -23,7 +23,7 @@ export async function startOAuth(env: Env, p: Platform, origin: string): Promise
       app,
       redirectUri: `${origin}/oauth/${p.id}/callback`,
       state,
-      codeChallenge: await pkceChallenge(verifier),
+      codeChallenge: await pkceChallenge(verifier, p.connect.pkceEncoding),
     }),
   };
 }

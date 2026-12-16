@@ -97,6 +97,11 @@ export async function safeEqual(a: string, b: string): Promise<boolean> {
   return d === 0;
 }
 
-export async function pkceChallenge(verifier: string): Promise<string> {
-  return b64url(await crypto.subtle.digest("SHA-256", enc.encode(verifier)));
+/**
+ * S256 PKCE challenge. RFC 7636 encodes the SHA-256 as base64url; TikTok's Login Kit expects
+ * the same digest hex-encoded instead.
+ */
+export async function pkceChallenge(verifier: string, encoding: "base64url" | "hex" = "base64url"): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(verifier)));
+  return encoding === "hex" ? [...digest].map((b) => b.toString(16).padStart(2, "0")).join("") : b64url(digest);
 }

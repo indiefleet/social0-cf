@@ -129,6 +129,8 @@ export const tiktok: Platform = {
   ],
   connect: {
     kind: "oauth",
+    // TikTok verifies code_challenge as the hex-encoded SHA-256 of the verifier, not base64url.
+    pkceEncoding: "hex",
     authorizeUrl: ({ app, redirectUri, state, codeChallenge }) => {
       const u = new URL("https://www.tiktok.com/v2/auth/authorize/");
       u.search = new URLSearchParams({
