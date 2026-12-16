@@ -252,11 +252,22 @@ export const tiktok: Platform = {
         return { kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } };
       }
 
-      const r = await tt("/post/publish/status/fetch/", token, { publish_id: st.publishId });
-      if (r.status >= 500) return poll(st);
+      // Every chunk is uploaded, so TikTok is already publishing this video. A retryable error here
+      // would send the runner back to init with fresh state and post the video a second time, so any
+      // failure to read the status just polls again; only a definite answer ends the delivery.
+      let r: { status: number; data: any };
+      try {
+        r = await tt("/post/publish/status/fetch/", token, { publish_id: st.publishId });
+      } catch {
+        return poll(st);
+      }
       const status: string | undefined = r.data?.data?.status;
       if (status === "FAILED") return { kind: "error", retryable: false, message: tiktokFailMessage(r.data?.data?.fail_reason) };
-      if (r.status >= 400 || isErr(r.data)) return apiError(r.status, r.data);
+      if (r.status >= 400 || isErr(r.data)) {
+        const f = mapTikTokError(r.status, r.data?.error);
+        if (f.retryable) return poll(st);
+        return { kind: "error", ...f, retryable: false, message: `${f.message} The video may still be published: check your TikTok profile before retrying.` };
+      }
       if (status === "PUBLISH_COMPLETE") {
         const ids = r.data?.data?.publicaly_available_post_id;
         const id = Array.isArray(ids) ? ids[0] : ids;

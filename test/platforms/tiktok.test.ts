@@ -163,6 +163,29 @@ describe("tiktok publish", () => {
     expect(await tiktok.publish(ctx, input)).toMatchObject({ kind: "done", platformPostId: "ttpub:p1", url: null });
   });
 
+  it("never sends a publishing video back to init: status read failures keep polling", async () => {
+    const st = { phase: "status", publishId: "p1", n: 0 };
+    const input = { text: "", media: [], options: {}, state: st };
+    const failures: Array<() => Promise<Response>> = [
+      async () => {
+        throw new TypeError("fetch failed");
+      },
+      async () => json({ error: { code: "rate_limit_exceeded", message: "slow down" } }, 429),
+      async () => json({ error: { code: "internal_error" } }, 503),
+    ];
+    for (const f of failures) {
+      vi.stubGlobal("fetch", vi.fn(f));
+      expect(await tiktok.publish(ctx, input)).toMatchObject({ kind: "wait", state: { phase: "status", publishId: "p1", n: 1 } });
+    }
+  });
+
+  it("a definite status error is final and warns the video may still appear", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: { code: "invalid_params", message: "Bad publish id" } }, 400)));
+    const r = await tiktok.publish(ctx, { text: "", media: [], options: {}, state: { phase: "status", publishId: "p1", n: 0 } });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as any).message).toContain("check your TikTok profile");
+  });
+
   it("declares the contract", () => {
     expect(tiktok.limits).toEqual({ maxChars: 2200, maxImages: 0, allowsVideo: true, textOnly: false });
     const url = (tiktok.connect as any).authorizeUrl({ app: { clientKey: "K" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
