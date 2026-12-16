@@ -22,6 +22,29 @@ describe("planChunks", () => {
     expect(chunkRange(size, chunkSize, total, 0)).toEqual({ start: 0, end: 10 * MB - 1 });
     expect(chunkRange(size, chunkSize, total, 1)).toEqual({ start: 10 * MB, end: size - 1 });
   });
+  it("never plans zero chunks: TikTok counts floor(size / chunk_size)", () => {
+    for (const size of [5 * MB, 5 * MB + 1, 7 * MB, 10 * MB - 1, 10 * MB, 15 * MB, 20 * MB - 1, 20 * MB, 100 * MB]) {
+      const { chunkSize, total } = planChunks(size);
+      expect(total, `${size}`).toBe(Math.floor(size / chunkSize));
+      expect(total, `${size}`).toBeGreaterThanOrEqual(1);
+      expect(chunkRange(size, chunkSize, total, total - 1).end).toBe(size - 1);
+    }
+    expect(planChunks(7 * MB)).toEqual({ chunkSize: 7 * MB, total: 1 });
+    expect(planChunks(20 * MB)).toEqual({ chunkSize: 10 * MB, total: 2 });
+  });
+  it("sends a 5-20 MB video in one PUT that covers every byte", async () => {
+    const puts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: RequestInit) => {
+      puts.push((init.headers as any)["Content-Range"]);
+      return new Response(null, { status: 201 });
+    }));
+    const size = 7 * MB;
+    const { chunkSize, total } = planChunks(size);
+    const state = { phase: "upload", publishId: "p1", uploadUrl: "https://up/1", size, mime: "video/mp4", chunkSize, total, next: 0, fails: 0 };
+    const r = await tiktok.publish(ctx, { text: "", media: [video(size)], options: {}, state });
+    expect(puts).toEqual([`bytes 0-${size - 1}/${size}`]);
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "status" } });
+  });
   it("respects TikTok's chunk-size and count limits for any size", () => {
     for (const size of [5 * MB, 5 * MB + 1, 19 * MB, 64 * MB + 7, 1024 * MB, 4096 * MB - 1]) {
       const { chunkSize, total } = planChunks(size);
