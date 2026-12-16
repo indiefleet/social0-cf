@@ -86,6 +86,8 @@ export type AppField = {
 
 export type OAuthConnect = {
   kind: "oauth";
+  /** How `codeChallenge` encodes the verifier's SHA-256: RFC 7636 base64url (default), or hex for TikTok. */
+  pkceEncoding?: "base64url" | "hex";
   /** Build the consent URL. `codeChallenge` is S256 of a verifier we keep server side. */
   authorizeUrl(a: { app: AppCreds; redirectUri: string; state: string; codeChallenge: string }): string;
   exchange(a: {
