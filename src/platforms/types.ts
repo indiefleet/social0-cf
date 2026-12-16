@@ -110,8 +110,14 @@ export type Platform = {
   /** Keys pasted on the Connections drawer. Empty for Bluesky. */
   appFields: AppField[];
   connect: OAuthConnect | CredentialsConnect;
-  /** Called before publish when tokens.expiresAt is within 5 minutes. */
+  /** Called before publish when tokens.expiresAt is within `refreshAheadMs` (default 5 minutes). */
   refresh?(ctx: { app: AppCreds; tokens: Tokens; account: AccountRecord }): Promise<Tokens>;
+  /**
+   * How long before expiry to refresh. Long-lived tokens that can only be refreshed while
+   * still valid (Threads, Instagram: 60 days) set this wide, so any post in that window
+   * extends them; a failed early refresh then publishes with the still-valid token.
+   */
+  refreshAheadMs?: number;
   publish(ctx: PlatformCtx, input: PublishInput): Promise<StepResult>;
   limits: {
     maxChars: number;
