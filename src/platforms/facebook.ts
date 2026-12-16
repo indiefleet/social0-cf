@@ -5,6 +5,9 @@ const V = "v21.0";
 const BASE = `https://graph.facebook.com/${V}`;
 const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
 
+const unconfirmed = (why: string) =>
+  `Facebook did not confirm the post (${why}). It may have been published: check your Page before retrying, so it isn't posted twice.`;
+
 /** `<pageId>_<postId>` the way Graph addresses a post. */
 export function facebookPostId(pageId: string, data: { post_id?: string; id?: string }): string | null {
   const raw = data.post_id ?? data.id;
@@ -75,9 +78,12 @@ export const facebook: Platform = {
         const link = typeof input.options.facebook === "object" && input.options.facebook ? (input.options.facebook as { link?: string }).link : undefined;
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link: link || undefined } });
       }
+      // This request creates the post and has no idempotency key: if Facebook errored on its side,
+      // the post may exist, and the runner's automatic retry would publish it a second time.
+      if (res.status >= 500) return { kind: "error", message: unconfirmed(`HTTP ${res.status} ${mapMetaError(res.status, res.data).message}`), retryable: false };
       if (!res.ok) return failFrom(res.status, res.data);
       const postId = facebookPostId(pageId, res.data);
-      if (!postId) return { kind: "error", message: "Facebook returned no post id", retryable: false };
+      if (!postId) return { kind: "error", message: unconfirmed("no post id in the response"), retryable: false };
 
       const fallback = video && images.length === 0 ? `https://www.facebook.com/${pageId}/videos/${postId.split("_").pop()}/` : `https://www.facebook.com/${postId}`;
       // Video ids are not post ids, so the permalink lookup only applies to feed/photo posts.

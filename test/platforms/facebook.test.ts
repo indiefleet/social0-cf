@@ -49,6 +49,19 @@ describe("facebook publish", () => {
     expect(url).toContain("graph-video.facebook.com");
     expect(String(init.body)).toContain("file_url=");
   });
+  it("does not auto-retry a post whose create request failed on Facebook's side", async () => {
+    for (const media_ of [[], [media("image/png")], [media("video/mp4")]]) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "An unknown error occurred", code: 1 } }), { status: 500 })));
+      const r = await facebook.publish(ctx, { text: "x", media: media_, options: {}, state: {} });
+      expect(r).toMatchObject({ kind: "error", retryable: false });
+      expect((r as any).message).toContain("may have been published");
+    }
+  });
+  it("still retries a refused unpublished photo upload, which can't create a post", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "down", code: 2 } }), { status: 503 })));
+    const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: true });
+  });
   it("maps permission errors to reconnect", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "must be granted pages_manage_posts", code: 200 } }), { status: 403 })));
     expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", reconnect: true });
