@@ -3,7 +3,6 @@ import { truncate } from "./meta-common";
 
 const API = "https://open.tiktokapis.com/v2";
 const MB = 1024 * 1024;
-const MIN_CHUNK = 5 * MB;
 const CHUNK = 10 * MB;
 const MAX_CHUNKS = 1000;
 /** Chunk PUTs per alarm run; keeps well under the ~45 fetch budget. */
@@ -12,11 +11,14 @@ const MAX_POLLS = 120;
 
 /**
  * TikTok chunk rules: 5-64 MB each, the final chunk may absorb the remainder
- * (up to 128 MB), at most 1000 chunks. Videos under 5 MB go up whole.
+ * (up to 128 MB), at most 1000 chunks, total_chunk_count = floor(size / chunk_size).
+ * Videos under 20 MB go up whole.
  * Chunks are ~10 MB so one buffered chunk stays far below the 128 MB isolate.
  */
 export function planChunks(size: number): { chunkSize: number; total: number } {
-  if (size < MIN_CHUNK) return { chunkSize: size, total: 1 };
+  // TikTok counts chunks as floor(size / chunk_size). Below two chunks' worth that floor is 0 or 1,
+  // so send the file as one chunk (a single chunk under 20 MB is inside the 64 MB per-chunk cap).
+  if (size < 2 * CHUNK) return { chunkSize: size, total: 1 };
   let chunkSize = CHUNK;
   while (Math.floor(size / chunkSize) > MAX_CHUNKS) chunkSize *= 2;
   return { chunkSize, total: Math.floor(size / chunkSize) };
