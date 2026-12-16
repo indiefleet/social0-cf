@@ -61,6 +61,24 @@ describe("instagram publish", () => {
     expect((init.headers as any).Authorization).toBe("Bearer tok");
     expect(JSON.parse(init.body as string)).toMatchObject({ media_type: "REELS", caption: "cap" });
   });
+  it("uses the platform's options (the runner passes options.instagram as options)", async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ id: "c9" })));
+    vi.stubGlobal("fetch", f);
+    await instagram.publish(
+      { account: { platformUserId: "77", username: "me", tokens: { accessToken: "tok" } } } as any,
+      { text: "cap", media: [media("video/mp4")], options: { collaborators: ["@friend"], isTrialReel: true, coverImageUrl: "https://c/1.jpg" }, state: {} },
+    );
+    const body = JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    expect(body).toMatchObject({ collaborators: ["friend"], share_to_feed: false, cover_url: "https://c/1.jpg" });
+  });
+  it("ignores malformed options instead of failing the post", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ id: "c9" }))));
+    const r = await instagram.publish(
+      { account: { platformUserId: "77", tokens: { accessToken: "tok" } } } as any,
+      { text: "cap", media: [media("image/jpeg")], options: { firstComment: 42, coverImageUrl: { x: 1 } }, state: {} },
+    );
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "main", id: "c9" } });
+  });
   it("declares the contract", () => {
     expect(instagram.limits).toEqual({ maxChars: 2200, maxImages: 10, allowsVideo: true, textOnly: false });
     const url = (instagram.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });

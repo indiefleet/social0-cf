@@ -19,7 +19,8 @@ export function instagramCollaborators(raw: unknown): string[] | undefined {
   return names.length ? names : undefined;
 }
 
-type IgOptions = { collaborators?: unknown; coverImageUrl?: string; isTrialReel?: boolean; firstComment?: string };
+/** Options from /v1 platform_options.instagram. Client-supplied JSON: every field is checked before use. */
+type IgOptions = { collaborators?: unknown; coverImageUrl?: unknown; isTrialReel?: unknown; firstComment?: unknown };
 
 /** Image post, Reel (any single video) or a carousel of up to 10 mixed items. */
 export function instagramPlan(text: string, media: MediaRef[], o: IgOptions = {}): ContainerPlan {
@@ -40,7 +41,7 @@ export function instagramPlan(text: string, media: MediaRef[], o: IgOptions = {}
         video_url: m.url,
         caption,
         collaborators,
-        cover_url: o.coverImageUrl || undefined,
+        cover_url: typeof o.coverImageUrl === "string" && /^https:\/\//i.test(o.coverImageUrl) ? o.coverImageUrl : undefined,
         // Trial reel: shown to non-followers first.
         share_to_feed: o.isTrialReel === true ? false : undefined,
       }),
@@ -116,9 +117,10 @@ export const instagram: Platform = {
     if (input.media.length === 0) {
       return { kind: "error", message: "Instagram requires at least one image or video.", retryable: false };
     }
-    const o = (input.options.instagram ?? {}) as IgOptions;
+    // The runner passes this platform's own options (platform_options.instagram on /v1).
+    const o = input.options as IgOptions;
     const token = ctx.account.tokens.accessToken;
-    const firstComment = o.firstComment?.trim();
+    const firstComment = typeof o.firstComment === "string" ? o.firstComment.trim() : "";
     return containerStep(
       {
         label: "Instagram",

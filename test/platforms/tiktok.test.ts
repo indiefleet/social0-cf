@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chunkRange, mapTikTokError, parseTikTokJson, planChunks, tiktok, tiktokFailMessage } from "../../src/platforms/tiktok";
+import { chunkRange, mapTikTokError, parseTikTokJson, planChunks, tiktok, tiktokFailMessage, tiktokPrivacy } from "../../src/platforms/tiktok";
 import type { MediaRef } from "../../src/platforms/types";
 
 const MB = 1024 * 1024;
@@ -74,9 +74,26 @@ describe("tiktok publish", () => {
     expect(init.source_info).toEqual({ source: "FILE_UPLOAD", video_size: 25 * MB, chunk_size: 10 * MB, total_chunk_count: 2 });
   });
 
+  it("posts with the privacy picked in the composer (the runner passes options.tiktok as options)", async () => {
+    const f = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.includes("creator_info")) return json({ data: { privacy_level_options: ["SELF_ONLY", "PUBLIC_TO_EVERYONE"] }, error: { code: "ok" } });
+      return json({ data: { publish_id: "p1", upload_url: "https://up/1" }, error: { code: "ok" } });
+    });
+    vi.stubGlobal("fetch", f);
+    await tiktok.publish(ctx, { text: "cap", media: [video(MB)], options: { privacy: "PUBLIC_TO_EVERYONE" }, state: {} });
+    expect(JSON.parse((f.mock.calls[1][1] as RequestInit).body as string).post_info.privacy_level).toBe("PUBLIC_TO_EVERYONE");
+  });
+
+  it("reads privacy from either key and defaults to SELF_ONLY", () => {
+    expect(tiktokPrivacy({})).toBe("SELF_ONLY");
+    expect(tiktokPrivacy({ privacy: "FOLLOWER_OF_CREATOR" })).toBe("FOLLOWER_OF_CREATOR");
+    expect(tiktokPrivacy({ privacyLevel: "MUTUAL_FOLLOW_FRIENDS", privacy: "SELF_ONLY" })).toBe("MUTUAL_FOLLOW_FRIENDS");
+    expect(tiktokPrivacy({ privacy: 3, privacyLevel: " " })).toBe("SELF_ONLY");
+  });
+
   it("rejects a privacy level the creator is not allowed to use", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => json({ data: { privacy_level_options: ["SELF_ONLY"] }, error: { code: "ok" } })));
-    const r = await tiktok.publish(ctx, { text: "", media: [video(MB)], options: { tiktok: { privacyLevel: "PUBLIC_TO_EVERYONE" } }, state: {} });
+    const r = await tiktok.publish(ctx, { text: "", media: [video(MB)], options: { privacyLevel: "PUBLIC_TO_EVERYONE" }, state: {} });
     expect(r).toMatchObject({ kind: "error", retryable: false });
   });
 
@@ -85,7 +102,7 @@ describe("tiktok publish", () => {
       url.includes("creator_info")
         ? json({ data: { privacy_level_options: ["PUBLIC_TO_EVERYONE"] }, error: { code: "ok" } })
         : json({ error: { code: "unaudited_client_can_only_post_to_private_accounts", message: "x" } }, 403)));
-    const r = await tiktok.publish(ctx, { text: "", media: [video(MB)], options: { tiktok: { privacyLevel: "PUBLIC_TO_EVERYONE" } }, state: {} });
+    const r = await tiktok.publish(ctx, { text: "", media: [video(MB)], options: { privacyLevel: "PUBLIC_TO_EVERYONE" }, state: {} });
     expect((r as any).message).toContain("unaudited");
   });
 
