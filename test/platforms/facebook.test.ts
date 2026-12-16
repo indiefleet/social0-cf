@@ -22,6 +22,15 @@ describe("facebook publish", () => {
     expect(r).toEqual({ kind: "done", platformPostId: "P1_1", url: "https://www.facebook.com/P1/posts/1" });
     expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v21.0/P1/feed");
   });
+  it("attaches the link from the platform's options (the runner passes options.facebook as options)", async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ id: "P1_1" })));
+    vi.stubGlobal("fetch", f);
+    await facebook.publish(ctx, { text: "read this", media: [], options: { link: "https://example.com/a" }, state: {} });
+    expect(JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)).toMatchObject({ link: "https://example.com/a" });
+    f.mockClear();
+    await facebook.publish(ctx, { text: "no link", media: [], options: { link: "javascript:alert(1)" }, state: {} });
+    expect(JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string).link).toBeUndefined();
+  });
   it("multi photo: unpublished photos then attached_media", async () => {
     let n = 0;
     const f = vi.fn(async (url: string, init?: RequestInit) => {

@@ -64,6 +64,12 @@ export function mapTikTokError(status: number, err: { code?: string; message?: s
   return { message: err?.message || `TikTok error (HTTP ${status})`, retryable: status >= 500 || status === 429, reconnect: false };
 }
 
+/** The privacy level to post with: the composer sends `privacy`, /v1 clients `privacyLevel`. Defaults to SELF_ONLY. */
+export function tiktokPrivacy(o: Record<string, unknown>): string {
+  for (const v of [o.privacyLevel, o.privacy]) if (typeof v === "string" && v.trim()) return v.trim();
+  return "SELF_ONLY";
+}
+
 /** Video ids are 64-bit; quote 16+ digit integers so JSON.parse keeps them exact. */
 export function parseTikTokJson(text: string): any {
   if (!text) return {};
@@ -182,11 +188,13 @@ export const tiktok: Platform = {
               : "TikTok requires a video.",
           };
         }
-        const o = (input.options.tiktok ?? {}) as Record<string, unknown>;
+        // The runner passes this platform's own options: { privacy } from the composer, or
+        // { privacyLevel, title, ... } from /v1 platform_options.tiktok.
+        const o = input.options;
         const creator = await tt("/post/publish/creator_info/query/", token, {});
         if (creator.status >= 400 || isErr(creator.data)) return apiError(creator.status, creator.data);
         const allowed: string[] = creator.data?.data?.privacy_level_options ?? [];
-        const privacy = typeof o.privacyLevel === "string" && o.privacyLevel ? o.privacyLevel : "SELF_ONLY";
+        const privacy = tiktokPrivacy(o);
         if (allowed.length && !allowed.includes(privacy)) {
           return { kind: "error", retryable: false, message: `TikTok does not allow privacy level ${privacy} for this account. Allowed: ${allowed.join(", ")}.` };
         }

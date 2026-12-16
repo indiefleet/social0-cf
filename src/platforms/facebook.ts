@@ -72,8 +72,9 @@ export const facebook: Platform = {
       } else if (video) {
         res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
       } else {
-        const link = typeof input.options.facebook === "object" && input.options.facebook ? (input.options.facebook as { link?: string }).link : undefined;
-        res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link: link || undefined } });
+        // The runner passes this platform's own options (platform_options.facebook on /v1).
+        const link = typeof input.options.link === "string" && /^https?:\/\//i.test(input.options.link.trim()) ? input.options.link.trim() : undefined;
+        res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link } });
       }
       if (!res.ok) return failFrom(res.status, res.data);
       const postId = facebookPostId(pageId, res.data);
