@@ -31,7 +31,9 @@ vi.mock("../src/platforms", () => {
       publish: (...a: unknown[]) => fake.publish(...a),
       refresh: (...a: unknown[]) => fake.refresh(...a),
     }) as unknown as Platform;
-  const all: Record<string, Platform> = { x: make("x"), bluesky: make("bluesky") };
+  // Like Threads/Instagram: 60-day tokens, refreshed on any post in their last 30 days.
+  const threads = { ...make("threads"), refreshAheadMs: 30 * 24 * 3_600_000 } as Platform;
+  const all: Record<string, Platform> = { x: make("x"), bluesky: make("bluesky"), threads };
   return { PLATFORMS: all, PLATFORM_ORDER: Object.keys(all), getPlatform: (id: string) => all[id] ?? null };
 });
 
@@ -54,7 +56,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-async function account(platform: "x" | "bluesky" = "x", user = "u1", tokens: Tokens = { accessToken: "a" }) {
+async function account(platform: "x" | "bluesky" | "threads" = "x", user = "u1", tokens: Tokens = { accessToken: "a" }) {
   const [a] = await upsertAccounts(env, platform, [{ platformUserId: user, username: user, displayName: null, avatarUrl: null, tokens }]);
   return a.id;
 }
@@ -203,6 +205,54 @@ describe("token refresh", () => {
     expect(post(a.id).status).toBe("published");
     expect(post(b.id).status).toBe("published");
     expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+  });
+});
+
+describe("long-lived token refresh window", () => {
+  const DAY = 24 * HOUR;
+  const lasting = (ms: number): Tokens => ({ accessToken: "old", expiresAt: Date.now() + ms });
+  const publishWith = async (platform: "x" | "threads", tokens: Tokens) => {
+    const acc = await account(platform, "u1", tokens);
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    await obj(p.deliveries[0].id).alarm();
+    return p;
+  };
+  const storedExpiry = () => env.DB.rows<Row>("SELECT expires_at FROM accounts")[0].expires_at;
+
+  it("refreshes a token inside the platform's window long before it expires, and saves it", async () => {
+    fake.refresh.mockResolvedValue({ accessToken: "new", expiresAt: Date.now() + 60 * DAY });
+    const p = await publishWith("threads", lasting(20 * DAY));
+    expect(fake.refresh).toHaveBeenCalledTimes(1);
+    expect(fake.publish.mock.calls[0][0].account.tokens.accessToken).toBe("new");
+    expect(storedExpiry()).toBeGreaterThan(Date.now() + 59 * DAY);
+    expect(post(p.id).status).toBe("published");
+  });
+
+  it("leaves a token outside the window alone", async () => {
+    await publishWith("threads", lasting(40 * DAY));
+    expect(fake.refresh).not.toHaveBeenCalled();
+    expect(fake.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("platforms without a window still refresh only right before expiry", async () => {
+    await publishWith("x", lasting(20 * DAY));
+    expect(fake.refresh).not.toHaveBeenCalled();
+  });
+
+  it("an early refresh that fails publishes with the still-valid token and keeps the account connected", async () => {
+    fake.refresh.mockRejectedValue(new Error("Threads token refresh failed: token too new"));
+    const p = await publishWith("threads", lasting(20 * DAY));
+    expect(fake.publish.mock.calls[0][0].account.tokens.accessToken).toBe("old");
+    expect(post(p.id).status).toBe("published");
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+  });
+
+  it("a failed refresh of a token that is about to expire still fails and asks for a reconnect", async () => {
+    fake.refresh.mockRejectedValue(new Error("Threads token refresh failed"));
+    const p = await publishWith("threads", lasting(60_000));
+    expect(fake.publish).not.toHaveBeenCalled();
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "failed" });
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("reconnect");
   });
 });
 

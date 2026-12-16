@@ -14,7 +14,7 @@ import {
   type PostRow,
 } from "../lib/store";
 import { getPlatform } from "../platforms";
-import { PlatformError, type StepResult, type Tokens } from "../platforms/types";
+import { PlatformError, type Platform, type StepResult, type Tokens } from "../platforms/types";
 
 /** Backoff for retryable failures: 1 min, 5 min, 20 min. A 4th failure is final. */
 export const RETRY_DELAYS = [60_000, 5 * 60_000, 20 * 60_000];
@@ -130,7 +130,11 @@ export async function cancelDelivery(env: Env, deliveryId: string) {
   await deliveryStub(env, deliveryId).cancel();
 }
 
-const expiresSoon = (t: Tokens) => !!t.expiresAt && t.expiresAt < Date.now() + REFRESH_MARGIN_MS;
+const expiresWithin = (t: Tokens, ms: number) => !!t.expiresAt && t.expiresAt < Date.now() + ms;
+/** The token is (nearly) dead: it must be refreshed before it can be used. */
+const expiresSoon = (t: Tokens) => expiresWithin(t, REFRESH_MARGIN_MS);
+/** Time to refresh: inside the platform's refresh window, which can open long before expiry. */
+const refreshDue = (p: Platform, t: Tokens) => expiresWithin(t, Math.max(p.refreshAheadMs ?? 0, REFRESH_MARGIN_MS));
 
 /**
  * Refresh an account's tokens if they are about to expire, and save them. Runs inside the
@@ -141,12 +145,18 @@ export async function refreshAccountTokens(env: Env, accountId: string): Promise
   const account = await getAccount(env, accountId);
   if (!account) return { ok: false, message: "This account was disconnected.", retryable: false, reconnect: false };
   const platform = getPlatform(account.platform);
-  if (!platform?.refresh || !expiresSoon(account.tokens)) return { ok: true, tokens: account.tokens };
+  if (!platform?.refresh || !refreshDue(platform, account.tokens)) return { ok: true, tokens: account.tokens };
   let tokens: Tokens;
   try {
     const app = (await getAppCreds(env, account.platform)) ?? {};
     tokens = await platform.refresh({ app, tokens: account.tokens, account });
   } catch (e) {
+    // An early refresh (the token still has time left) that fails costs nothing: publish with the
+    // current token and try again on the next post, rather than failing this one or asking for a reconnect.
+    if (!expiresSoon(account.tokens)) {
+      console.warn(`Early ${platform.name} token refresh for account ${account.id} failed; using the current token: ${msg(e)}`);
+      return { ok: true, tokens: account.tokens };
+    }
     // Keep the publisher's verdict (e.g. a 5xx is worth retrying); anything else means the login is gone.
     const retryable = e instanceof PlatformError ? e.retryable : false;
     const reconnect = e instanceof PlatformError ? e.reconnect : true;
@@ -202,7 +212,7 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow): Promise<StepRes
     if (!account) throw new PlatformError("This account was disconnected.");
     const app = (await getAppCreds(env, d.platform)) ?? {};
 
-    if (platform.refresh && expiresSoon(account.tokens)) {
+    if (platform.refresh && refreshDue(platform, account.tokens)) {
       const r = await deliveryStub(env, `account:${account.id}`).refreshAccount(account.id);
       if (!r.ok) throw new PlatformError(r.message, r.retryable, r.reconnect);
       account.tokens = r.tokens;

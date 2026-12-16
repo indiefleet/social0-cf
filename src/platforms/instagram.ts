@@ -1,3 +1,4 @@
+import { META_REFRESH_AHEAD_MS } from "./meta-common";
 import type { Platform, ConnectedAccount, MediaRef } from "./types";
 import { containerStep, graph, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
 
@@ -107,6 +108,9 @@ export const instagram: Platform = {
       ];
     },
   },
+  // Long-lived tokens last 60 days and can only be refreshed while still valid (and at least
+  // 24 h old): refresh on any post in the last 30 days, so posting monthly keeps the account connected.
+  refreshAheadMs: META_REFRESH_AHEAD_MS,
   async refresh({ tokens }) {
     const r = await graph("https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token", { token: tokens.accessToken });
     if (!r.ok || !r.data.access_token) throw new Error(mapMetaError(r.status, r.data, "Instagram token refresh failed").message);

@@ -189,3 +189,6 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     return { kind: "error", message: e instanceof Error ? e.message : String(e), retryable: !publishing };
   }
 }
+
+/** Refresh window for Threads and Instagram long-lived (60-day) tokens. */
+export const META_REFRESH_AHEAD_MS = 30 * 24 * 60 * 60 * 1000;

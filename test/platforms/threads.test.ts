@@ -112,6 +112,10 @@ describe("threads module", () => {
     expect(url).toContain("threads.net/oauth/authorize");
     expect(url).toContain("threads_content_publish");
   });
+  it("Threads and Instagram refresh their 60-day tokens on any post in the last 30 days", async () => {
+    const { instagram } = await import("../../src/platforms/instagram");
+    for (const p of [threads, instagram]) expect(p.refreshAheadMs).toBe(30 * 24 * 3_600_000);
+  });
   it("rejects empty posts", async () => {
     const r = await threads.publish({ account: { platformUserId: "1", tokens: { accessToken: "t" } } } as any, { text: " ", media: [], options: {}, state: {} });
     expect(r.kind).toBe("error");
