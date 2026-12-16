@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP, IMAGES_PER_STEP } from "../../src/platforms/x";
+import { x, planAppendBatch, segmentCount, mapXError, parseXError, CHUNK_BYTES, APPENDS_PER_STEP } from "../../src/platforms/x";
 import type { MediaRef, PlatformCtx } from "../../src/platforms/types";
 
 const ctx = (): PlatformCtx => ({
@@ -155,24 +155,6 @@ describe("docs conformance", () => {
     expect(r).toMatchObject({ kind: "error", retryable: false });
   });
 
-  it("allows up to 20 photos per post", async () => {
-    let n = 0;
-    let body: any;
-    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-      if (url.endsWith("/media/upload")) return Response.json({ data: { id: `m${++n}` } });
-      body = JSON.parse(init!.body as string);
-      return Response.json({ data: { id: "7" } }, { status: 201 });
-    });
-    const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 10));
-    let step = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} });
-    while (step.kind === "wait") step = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: step.state });
-    expect(step).toMatchObject({ kind: "done" });
-    expect(body.media.media_ids).toHaveLength(20);
-    expect(x.limits.maxImages).toBe(20);
-    const r = await x.publish(ctx(), { text: "too many", media: [...imgs, media("image/jpeg", 10)], options: {}, state: {} });
-    expect(r).toMatchObject({ kind: "error", retryable: false });
-  });
-
   it("omits empty text when media is attached (text is required unless media is provided)", async () => {
     let body: any;
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -218,22 +200,41 @@ describe("no double posts", () => {
   });
 });
 
-describe("subrequest budget", () => {
-  it("uploads many images across steps and resumes from the saved ids", async () => {
+describe("image count", () => {
+  const capture = () => {
     let n = 0;
-    let body: any;
+    const calls = { uploads: 0, body: undefined as any };
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-      if (url.endsWith("/media/upload")) return Response.json({ data: { id: `m${++n}` } });
-      body = JSON.parse(init!.body as string);
+      if (url.endsWith("/media/upload")) {
+        calls.uploads++;
+        return Response.json({ data: { id: `m${++n}` } });
+      }
+      calls.body = JSON.parse(init!.body as string);
       return Response.json({ data: { id: "7" } }, { status: 201 });
     });
-    const imgs = Array.from({ length: 20 }, () => media("image/jpeg", 10));
-    const first = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: {} });
-    if (first.kind !== "wait") throw new Error(`expected wait, got ${first.kind}`);
-    const ids = first.state.ids as string[];
-    expect(ids).toHaveLength(IMAGES_PER_STEP);
-    const second = await x.publish(ctx(), { text: "many", media: imgs, options: {}, state: { ids } });
-    expect(second).toMatchObject({ kind: "done" });
-    expect(body.media.media_ids).toEqual(Array.from({ length: 20 }, (_, i) => `m${i + 1}`));
+    return calls;
+  };
+
+  it("posts up to 4 images, X's limit per post", async () => {
+    const calls = capture();
+    const r = await x.publish(ctx(), { text: "four", media: Array.from({ length: 4 }, () => media("image/jpeg", 10)), options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "done" });
+    expect(calls.body.media.media_ids).toEqual(["m1", "m2", "m3", "m4"]);
+  });
+
+  it("rejects a fifth image before uploading anything, and declares the limit to the composer", async () => {
+    const calls = capture();
+    const r = await x.publish(ctx(), { text: "five", media: Array.from({ length: 5 }, () => media("image/jpeg", 10)), options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect(calls.uploads).toBe(0);
+    expect(x.limits.maxImages).toBe(4);
+  });
+
+  it("resumes from image ids saved by an earlier step", async () => {
+    const calls = capture();
+    const r = await x.publish(ctx(), { text: "resume", media: Array.from({ length: 4 }, () => media("image/jpeg", 10)), options: {}, state: { ids: ["a", "b"] } });
+    expect(r).toMatchObject({ kind: "done" });
+    expect(calls.uploads).toBe(2);
+    expect(calls.body.media.media_ids).toEqual(["a", "b", "m1", "m2"]);
   });
 });

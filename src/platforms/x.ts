@@ -13,7 +13,8 @@ import {
 const API = "https://api.x.com/2";
 /** `media` replaces the deprecated `media.write` alias. */
 const SCOPES = "tweet.read tweet.write users.read offline.access media";
-const MAX_IMAGES = 20;
+/** POST /2/tweets takes at most 4 media_ids: 4 photos, or 1 GIF, or 1 video. */
+const MAX_IMAGES = 4;
 /** Simple upload (tweet_image). */
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 /** Chunked upload with tweet_gif; the simple upload only takes 5 MB GIFs and processes them synchronously. */
