@@ -97,8 +97,13 @@ export type ContainerPlan = {
 
 const MAX_POLLS = 120;
 const POLL_MS = 5000;
+/** Publish requests whose outcome we could not confirm before giving up. */
+export const MAX_PUBLISH_ATTEMPTS = 3;
+/** Pause before re-checking a container whose publish request had an unknown outcome. */
+export const PUBLISH_RECHECK_MS = 30_000;
 
-type ContainerState = { phase?: "children" | "main"; ids?: string[]; id?: string; n?: number };
+/** `pub` counts publish requests already sent for the main container `id`. */
+type ContainerState = { phase?: "children" | "main"; ids?: string[]; id?: string; n?: number; pub?: number };
 
 export type ContainerStatus = "ready" | "pending" | { error: string };
 
@@ -124,6 +129,12 @@ export function readStatus(label: string, field: "status" | "status_code", g: Gr
 /**
  * One alarm run of the container flow: create (children ->) container, poll,
  * publish. Each call does bounded work and returns `wait` to be resumed.
+ *
+ * The publish request has no idempotency key, so a publish whose outcome is unknown
+ * (5xx, rate limit, network error, 2xx without an id) never goes back to the runner as a
+ * retryable error: the runner would start over with new containers and could post twice.
+ * It waits and re-checks the same container instead. PUBLISHED means the earlier request
+ * landed; FINISHED means it did not, and publishing that same container again is safe.
  */
 export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw: Record<string, unknown>): Promise<StepResult> {
   const st = raw as ContainerState;
@@ -135,7 +146,15 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     n >= MAX_POLLS
       ? { kind: "error", message: `${api.label} media did not become ready in time. Try a smaller file, or try again.`, retryable: false }
       : { kind: "wait", afterMs: POLL_MS, state: { ...state, n: n + 1 } };
-  let publishing = false;
+  const unconfirmed = (id: string, pub: number, why: string): StepResult =>
+    pub >= MAX_PUBLISH_ATTEMPTS
+      ? {
+          kind: "error",
+          message: `${api.label} did not confirm the post (${why}). It may have been published: check your profile before retrying, so it isn't posted twice.`,
+          retryable: false,
+        }
+      : { kind: "wait", afterMs: PUBLISH_RECHECK_MS * pub, state: { phase: "main", id, n: 0, pub } };
+  let publishing: { id: string; pub: number } | null = null;
   try {
     const startMain = async (childIds: string[]): Promise<StepResult> => {
       const r = await create(plan.main(childIds));
@@ -168,11 +187,18 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     }
 
     const id = st.id!;
-    const s = readStatus(api.label, api.statusField, await status(id));
+    const pub = st.pub ?? 0;
+    const g = await status(id);
+    if (g.ok && g.data?.[api.statusField] === "PUBLISHED") {
+      // An earlier publish request landed but its response was lost. The container id is all we have.
+      const url = await api.permalink(id).catch(() => null);
+      return { kind: "done", platformPostId: id, url };
+    }
+    const s = readStatus(api.label, api.statusField, g);
     if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
-    if (s === "pending") return waitOrTimeout(st);
+    if (s === "pending") return pub && n >= MAX_POLLS ? unconfirmed(id, MAX_PUBLISH_ATTEMPTS, "its status could not be read") : waitOrTimeout(st);
 
-    publishing = true;
+    publishing = { id, pub: pub + 1 };
     const p = await graph(`${api.base}/${api.userId}/${api.publishPath}`, {
       token: api.token,
       bearer: api.bearer,
@@ -180,12 +206,19 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       form: !api.bearer,
     });
     const postId = parseId(p.data);
-    if (!p.ok || !postId) return failFrom(p.status, p.data, `${api.label} publish failed`);
+    if (!p.ok || !postId) {
+      const f = mapMetaError(p.status, p.data, `${api.label} publish failed`);
+      // A definite refusal (bad request, permissions, dead token) is final; anything else may have landed.
+      if (p.ok || f.retryable) return unconfirmed(id, publishing.pub, p.ok ? "no post id in the response" : f.message);
+      return { kind: "error", ...f };
+    }
     const url = await api.permalink(postId).catch(() => null);
     await api.afterPublish?.(postId).catch(() => {});
     return { kind: "done", platformPostId: postId, url };
   } catch (e) {
-    // After the publish request left, a retry could double-post.
-    return { kind: "error", message: e instanceof Error ? e.message : String(e), retryable: !publishing };
+    const why = e instanceof Error ? e.message : String(e);
+    // The publish request may have reached Meta: re-check the same container rather than start over.
+    if (publishing) return unconfirmed(publishing.id, publishing.pub, why);
+    return { kind: "error", message: why, retryable: true };
   }
 }

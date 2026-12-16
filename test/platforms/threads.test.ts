@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { threads, threadsPlan } from "../../src/platforms/threads";
-import { containerStep, mapMetaError, truncate, type ContainerApi } from "../../src/platforms/meta-common";
+import { containerStep, mapMetaError, MAX_PUBLISH_ATTEMPTS, PUBLISH_RECHECK_MS, truncate, type ContainerApi } from "../../src/platforms/meta-common";
 import type { MediaRef } from "../../src/platforms/types";
 
 const media = (mime: string, n = 1): MediaRef => ({ id: `m${n}`, mime, size: 1, filename: "f", url: `https://x/${n}`, open: async () => new ReadableStream() });
@@ -95,12 +95,59 @@ describe("containerStep state machine", () => {
     expect(s2).toMatchObject({ kind: "wait", state: { phase: "main", id: "id3" } });
   });
 
-  it("does not auto-retry once the publish request was sent", async () => {
+  it("re-checks the same container when the publish request fails in transit, never starts over", async () => {
+    const calls: string[] = [];
+    let publishResult: () => Response = () => {
+      throw new Error("boom");
+    };
+    let containerStatus = "FINISHED";
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-      if (url.includes("threads_publish")) throw new Error("boom");
-      return json({ status: "FINISHED" });
+      calls.push(url);
+      if (url.includes("threads_publish")) return publishResult();
+      if (url.includes("/u1/threads")) throw new Error("must not create a new container");
+      return json({ status: containerStatus });
     }));
-    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false });
+    const plan = threadsPlan("x", []);
+    const s1 = await containerStep(api(), plan, { phase: "main", id: "c1" });
+    expect(s1).toMatchObject({ kind: "wait", afterMs: PUBLISH_RECHECK_MS, state: { phase: "main", id: "c1", pub: 1 } });
+
+    // The lost request did land: Threads reports the container PUBLISHED. Done, no second publish.
+    containerStatus = "PUBLISHED";
+    calls.length = 0;
+    expect(await containerStep(api(), plan, (s1 as any).state)).toMatchObject({ kind: "done", platformPostId: "c1" });
+    expect(calls.some((u) => u.includes("threads_publish"))).toBe(false);
+
+    // It did not land: the container is still FINISHED, so publishing that same container again is safe.
+    containerStatus = "FINISHED";
+    publishResult = () => json({ id: "post1" });
+    expect(await containerStep(api(), plan, (s1 as any).state)).toEqual({ kind: "done", platformPostId: "post1", url: "https://p/1" });
+  });
+
+  it("treats a 5xx or rate limit from publish as unconfirmed, not as a retry from scratch", async () => {
+    for (const [status, body] of [[500, { error: { message: "Service unavailable", code: 2 } }], [400, { error: { message: "limit", code: 4 } }]] as const) {
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("threads_publish") ? json(body, status) : json({ status: "FINISHED" }))));
+      expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "wait", state: { id: "c1", pub: 1 } });
+    }
+  });
+
+  it("gives up without a retry after repeated unconfirmed publishes", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("threads_publish") ? json({}, 502) : json({ status: "FINISHED" }))));
+    const r = await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1", pub: MAX_PUBLISH_ATTEMPTS - 1 });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as any).message).toContain("may have been published");
+  });
+
+  it("a definite refusal from publish is a final error", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("threads_publish") ? json({ error: { message: "Invalid parameter", code: 100 } }, 400) : json({ status: "FINISHED" })));
+    expect(await containerStep(api(), threadsPlan("x", []), { phase: "main", id: "c1" })).toMatchObject({ kind: "error", retryable: false, message: "Invalid parameter" });
+  });
+
+  it("a failure before publishing stays retryable", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new Error("network down");
+    }));
+    expect(await containerStep(api(), threadsPlan("x", []), {})).toMatchObject({ kind: "error", retryable: true });
   });
 });
 
