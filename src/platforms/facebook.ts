@@ -1,7 +1,7 @@
 import type { Platform, ConnectedAccount, StepResult } from "./types";
-import { failFrom, graph, mapMetaError } from "./meta-common";
+import { failFrom, graph, GRAPH_VERSION, mapMetaError } from "./meta-common";
 
-const V = "v21.0";
+const V = GRAPH_VERSION;
 const BASE = `https://graph.facebook.com/${V}`;
 const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
 

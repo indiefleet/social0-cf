@@ -57,7 +57,7 @@ describe("instagram publish", () => {
     );
     expect(r).toMatchObject({ kind: "wait", state: { phase: "main", id: "c9" } });
     const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://graph.instagram.com/v21.0/77/media");
+    expect(url).toBe("https://graph.instagram.com/v26.0/77/media");
     expect((init.headers as any).Authorization).toBe("Bearer tok");
     expect(JSON.parse(init.body as string)).toMatchObject({ media_type: "REELS", caption: "cap" });
   });

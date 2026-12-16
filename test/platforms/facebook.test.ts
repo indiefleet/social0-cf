@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { facebook, facebookPostId } from "../../src/platforms/facebook";
+import { GRAPH_VERSION } from "../../src/platforms/meta-common";
 import type { MediaRef } from "../../src/platforms/types";
 
 const media = (mime: string, n = 1): MediaRef => ({ id: `m${n}`, mime, size: 1, filename: "f", url: `https://x/${n}`, open: async () => new ReadableStream() });
@@ -20,7 +21,7 @@ describe("facebook publish", () => {
     vi.stubGlobal("fetch", f);
     const r = await facebook.publish(ctx, { text: "hello", media: [], options: {}, state: {} });
     expect(r).toEqual({ kind: "done", platformPostId: "P1_1", url: "https://www.facebook.com/P1/posts/1" });
-    expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v21.0/P1/feed");
+    expect((f.mock.calls[0] as any)[0]).toBe("https://graph.facebook.com/v26.0/P1/feed");
   });
   it("multi photo: unpublished photos then attached_media", async () => {
     let n = 0;
@@ -65,9 +66,13 @@ describe("facebook connect", () => {
     expect(accts.map((a: any) => [a.platformUserId, a.tokens.accessToken])).toEqual([["1", "t1"], ["2", "t2"]]);
     expect(accts[1].avatarUrl).toBe("u");
   });
+  it("pins a Graph API version Meta still serves (v21.0 is removed on 2027-01-21)", () => {
+    expect(GRAPH_VERSION).toMatch(/^v\d+\.0$/);
+    expect(Number(GRAPH_VERSION.slice(1, -2))).toBeGreaterThanOrEqual(26);
+  });
   it("uses versioned dialog URL and the matching scopes", () => {
     const url = (facebook.connect as any).authorizeUrl({ app: { appId: "A" }, redirectUri: "https://r", state: "s", codeChallenge: "c" });
-    expect(url).toContain("facebook.com/v21.0/dialog/oauth");
+    expect(url).toContain("facebook.com/v26.0/dialog/oauth");
     expect(decodeURIComponent(url)).toContain("pages_show_list,pages_manage_posts,pages_read_engagement");
   });
 });

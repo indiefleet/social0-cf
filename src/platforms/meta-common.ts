@@ -1,5 +1,12 @@
 import type { StepResult } from "./types";
 
+/**
+ * Graph API version for Facebook and Instagram. Meta removes a version two years after
+ * the next one ships (v21.0 is removed on 2027-01-21), after which calls are served by the
+ * oldest supported version instead. v26.0 shipped 2026-07-29; bump it before about mid-2028.
+ */
+export const GRAPH_VERSION = "v26.0";
+
 export function truncate(text: string, max: number, ellipsis = "..."): string {
   const t = text.trim();
   return t.length <= max ? t : t.slice(0, max - ellipsis.length) + ellipsis;
