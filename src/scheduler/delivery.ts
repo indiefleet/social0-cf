@@ -225,7 +225,13 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow): Promise<StepRes
   try {
     const platform = getPlatform(d.platform);
     if (!platform) throw new PlatformError(`Unknown platform ${d.platform}`);
-    const account = await getAccount(env, d.account_id);
+    let account;
+    try {
+      account = await getAccount(env, d.account_id);
+    } catch {
+      // The saved login can't be decrypted (ENCRYPTION_KEY changed or lost): retrying can't help.
+      throw new PlatformError("Can't read this account's saved login (was ENCRYPTION_KEY changed?). Reconnect the account.", false, true);
+    }
     if (!account) throw new PlatformError("This account was disconnected.");
     const app = (await getAppCreds(env, d.platform)) ?? {};
 

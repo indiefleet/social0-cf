@@ -186,6 +186,16 @@ describe("token refresh", () => {
     expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("reconnect");
   });
 
+  it("fails at once, asking for a reconnect, when the saved login can't be decrypted", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    env.DB.sqlite.prepare("UPDATE accounts SET tokens_enc = 'garbage'").run();
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "failed", attempts: 1 });
+    expect(deliveries(p.id)[0].error).toMatch(/ENCRYPTION_KEY/);
+    expect(fake.publish).not.toHaveBeenCalled();
+  });
+
   it("refreshes a rotating refresh token once when two deliveries for one account run together", async () => {
     const acc = await account("x", "u1", expired());
     let valid = "r0";
