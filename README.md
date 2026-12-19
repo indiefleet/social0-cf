@@ -98,7 +98,7 @@ Measured on a Workers Free account before building this:
 | Limit | What it means here |
 | --- | --- |
 | 100 MB request body | Uploads max out at 100 MB. |
-| 10 ms CPU per request | Fine for the dashboard and API, which use 3–7 ms. |
+| 10 ms CPU per request | The dashboard and API usually use 2–10 ms (`wrangler tail` on a fresh Free-plan deploy showed a few warm requests up to about 25 ms, with no `exceededCpu` errors). |
 | 30 s CPU per Durable Object alarm | Each publish step runs inside an alarm. Big videos upload in chunks across several alarms. |
 | 50 subrequests per invocation | Publish steps keep under 45 calls and resume in the next alarm. |
 | 100k requests/day, 5 GB D1, 10 GB R2 | Far more than one person's posting needs. |
