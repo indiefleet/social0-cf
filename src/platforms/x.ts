@@ -248,6 +248,7 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
   const body: Json = {};
   if (input.text) body.text = input.text;
   if (ids.length) body.media = { media_ids: ids };
+  await ctx.beforeCreate?.();
   const id = await createPost(token, body);
   const who = ctx.account.username ?? "i";
   return { kind: "done", platformPostId: String(id), url: `https://x.com/${who}/status/${id}` };

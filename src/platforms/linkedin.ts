@@ -224,6 +224,7 @@ async function run(ctx: PlatformCtx, input: PublishInput): Promise<StepResult> {
     content = { media: { id: r.urn } };
   }
 
+  await ctx.beforeCreate?.();
   const { res, data } = await createPost(
     token,
     JSON.stringify({

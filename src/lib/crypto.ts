@@ -55,11 +55,18 @@ export async function encrypt(secret: string, plaintext: string): Promise<string
   return b64url(out);
 }
 
+/** Stored data can't be decrypted: ENCRYPTION_KEY is not the one it was saved with. */
+export class DecryptError extends Error {}
+
 export async function decrypt(secret: string, data: string): Promise<string> {
   const key = await derived(secret, "data", "aes");
-  const raw = fromB64url(data);
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.subarray(0, 12) }, key, raw.subarray(12));
-  return dec.decode(pt);
+  try {
+    const raw = fromB64url(data);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.subarray(0, 12) }, key, raw.subarray(12));
+    return dec.decode(pt);
+  } catch (e) {
+    throw new DecryptError(e instanceof Error ? e.message : String(e));
+  }
 }
 
 export async function encryptJson(secret: string, v: unknown): Promise<string> {

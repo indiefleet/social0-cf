@@ -1,6 +1,6 @@
 import { META_REFRESH_AHEAD_MS } from "./meta-common";
 import type { Platform, ConnectedAccount, MediaRef } from "./types";
-import { containerStep, graph, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
+import { containerStep, graph, mapMetaError, refreshError, truncate, type ContainerPlan } from "./meta-common";
 
 const BASE = "https://graph.threads.net/v1.0";
 const isVideo = (m: MediaRef) => m.mime.startsWith("video/");
@@ -49,15 +49,13 @@ export const threads: Platform = {
       });
       if (!short.ok || !short.data.access_token) throw new Error(mapMetaError(short.status, short.data, "Threads token exchange failed").message);
       let token: string = short.data.access_token;
-      let expiresIn: number | undefined = 3600;
       const long = await graph(
         `https://graph.threads.net/access_token?grant_type=th_exchange_token&client_secret=${encodeURIComponent(app.appSecret)}`,
         { token },
       );
-      if (long.ok && long.data.access_token) {
-        token = long.data.access_token;
-        expiresIn = long.data.expires_in;
-      }
+      // The first token lasts an hour: an account saved with it would stop working before most scheduled posts.
+      if (!long.ok || !long.data.access_token) throw new Error(mapMetaError(long.status, long.data, "Threads did not return a long-lived token").message);
+      token = long.data.access_token;
       const me = await graph(`${BASE}/me?fields=id,username,name,threads_profile_picture_url`, { token });
       if (!me.ok || !me.data.id) throw new Error(mapMetaError(me.status, me.data, "Could not load the Threads profile").message);
       return [
@@ -66,7 +64,7 @@ export const threads: Platform = {
           username: me.data.username ?? null,
           displayName: me.data.name ?? me.data.username ?? null,
           avatarUrl: me.data.threads_profile_picture_url ?? null,
-          tokens: { accessToken: token, expiresAt: expiry(expiresIn) },
+          tokens: { accessToken: token, expiresAt: expiry(long.data.expires_in) },
         },
       ];
     },
@@ -76,7 +74,7 @@ export const threads: Platform = {
   refreshAheadMs: META_REFRESH_AHEAD_MS,
   async refresh({ tokens }) {
     const r = await graph("https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token", { token: tokens.accessToken });
-    if (!r.ok || !r.data.access_token) throw new Error(mapMetaError(r.status, r.data, "Threads token refresh failed").message);
+    if (!r.ok || !r.data.access_token) throw refreshError(r, "Threads token refresh failed");
     return { ...tokens, accessToken: r.data.access_token, expiresAt: expiry(r.data.expires_in) };
   },
   async publish(ctx, input) {

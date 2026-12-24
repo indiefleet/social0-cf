@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 
 import type { Env } from "../src/env";
-import { loginClientKey } from "../src/lib/auth";
+import { loginClientKey, sessionCookie } from "../src/lib/auth";
 import { serveMedia, signedMediaUrl, signUploadKey } from "../src/lib/media";
 import { api } from "../src/routes/api";
 import { v1 } from "../src/routes/v1";
@@ -205,5 +205,20 @@ describe("PUT /v1/media/upload/:token", () => {
     const env = { ENCRYPTION_KEY: SECRET, MEDIA: uploadBucket() } as unknown as Env;
     const query = await signUploadKey(env, "media/other");
     expect((await put(env, query, new Uint8Array([1]))).status).toBe(403);
+  });
+});
+
+describe("a changed ENCRYPTION_KEY", () => {
+  it("still lets the owner open the dashboard, with the unreadable app keys shown as not saved", async () => {
+    const { testEnv } = await import("./helpers/env");
+    const { api } = await import("../src/routes/api");
+    const { setAppCreds } = await import("../src/lib/store");
+    const { env } = testEnv();
+    await setAppCreds({ ...env, ENCRYPTION_KEY: "the old key" }, "x", { clientId: "i", clientSecret: "s" });
+    const cookie = (await sessionCookie(env)).split(";")[0];
+    const res = await api.request("/bootstrap", { headers: { cookie } }, env);
+    expect(res.status).toBe(200);
+    const { platforms } = (await res.json()) as { platforms: { id: string; appConfigured: boolean }[] };
+    expect(platforms.find((p) => p.id === "x")!.appConfigured).toBe(false);
   });
 });

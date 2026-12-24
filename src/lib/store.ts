@@ -1,7 +1,7 @@
 import type { Env } from "../env";
 import type { AccountRecord, AppCreds, ConnectedAccount, PlatformId, Tokens } from "../platforms/types";
 import type { AccountDTO, DeliveryDTO, MediaDTO, PostDTO, PostStatus } from "../shared/api";
-import { decryptJson, encryptJson } from "./crypto";
+import { decryptJson, DecryptError, encryptJson } from "./crypto";
 import { signedMediaUrl } from "./media";
 
 const now = () => Date.now();
@@ -45,7 +45,14 @@ export async function deleteSetting(env: Env, key: string): Promise<void> {
 
 export async function getAppCreds(env: Env, platform: PlatformId): Promise<AppCreds | null> {
   const v = await getSetting(env, `app:${platform}`);
-  return v ? decryptJson<AppCreds>(env.ENCRYPTION_KEY, v) : null;
+  if (!v) return null;
+  try {
+    return await decryptJson<AppCreds>(env.ENCRYPTION_KEY, v);
+  } catch (e) {
+    // Saved with another ENCRYPTION_KEY: gone for good. Read as "not saved", so the dashboard still opens and they can be entered again.
+    if (e instanceof DecryptError) return null;
+    throw e;
+  }
 }
 
 export async function setAppCreds(env: Env, platform: PlatformId, creds: AppCreds): Promise<void> {
@@ -244,6 +251,14 @@ export function rollupStatus(statuses: DeliveryDTO["status"][]): PostStatus {
 }
 
 export async function refreshPostStatus(env: Env, postId: string): Promise<PostStatus> {
+  for (;;) {
+    const status = await tryRefreshPostStatus(env, postId);
+    if (status) return status;
+  }
+}
+
+/** One attempt; null when the post changed since it was read, so an older view never overwrites a newer one. */
+async function tryRefreshPostStatus(env: Env, postId: string): Promise<PostStatus | null> {
   const post = await getPostRow(env, postId);
   if (!post || post.status === "draft") return post?.status ?? "failed";
   const dels = await deliveriesFor(env, [postId]);
@@ -253,8 +268,8 @@ export async function refreshPostStatus(env: Env, postId: string): Promise<PostS
   if (status === "publishing" && post.scheduled_at && post.scheduled_at > now() && !dels.some((d) => d.status === "running"))
     status = "scheduled";
   const publishedAt = status === "published" || status === "partial" ? Math.max(...dels.map((d) => d.published_at ?? 0)) || now() : null;
-  await env.DB.prepare("UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ?")
-    .bind(status, publishedAt, now(), postId)
+  const r = await env.DB.prepare("UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ? AND updated_at = ?")
+    .bind(status, publishedAt, Math.max(now(), post.updated_at + 1), postId, post.updated_at)
     .run();
-  return status;
+  return r.meta.changes ? status : null;
 }

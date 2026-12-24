@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
+import { DecryptError } from "../lib/crypto";
 import { mediaRefs } from "../lib/media";
 import {
   addEvent,
@@ -14,7 +15,7 @@ import {
   type PostRow,
 } from "../lib/store";
 import { getPlatform } from "../platforms";
-import { PlatformError, type Platform, type StepResult, type Tokens } from "../platforms/types";
+import { PlatformError, type AccountRecord, type AppCreds, type Platform, type PublishInput, type StepResult, type Tokens } from "../platforms/types";
 
 /** Backoff for retryable failures: 1 min, 5 min, 20 min. A 4th failure is final. */
 export const RETRY_DELAYS = [60_000, 5 * 60_000, 20 * 60_000];
@@ -40,9 +41,19 @@ export type StepOutcome = { result: StepResult; attempts: number; at: number };
 export type StepJournal = {
   load(): Promise<StepOutcome | undefined>;
   save(o: StepOutcome): Promise<void>;
+  /** Note that the request creating the post is about to go out. */
+  markCreate(): Promise<void>;
+  /** True when such a request went out in an earlier run whose outcome was never saved. */
+  createUnconfirmed(): Promise<boolean>;
   clear(): Promise<void>;
 };
-const NO_JOURNAL: StepJournal = { load: async () => undefined, save: async () => {}, clear: async () => {} };
+const NO_JOURNAL: StepJournal = {
+  load: async () => undefined,
+  save: async () => {},
+  markCreate: async () => {},
+  createUnconfirmed: async () => false,
+  clear: async () => {},
+};
 
 export type RefreshOutcome = { ok: true; tokens: Tokens } | { ok: false; message: string; retryable: boolean; reconnect: boolean };
 
@@ -126,7 +137,12 @@ export class Delivery extends DurableObject<Env> {
     return {
       load: () => s.get<StepOutcome>("outcome"),
       save: (o) => s.put("outcome", o),
-      clear: async () => void (await s.delete("outcome")),
+      markCreate: () => s.put("creating", true),
+      createUnconfirmed: async () => !!(await s.get("creating")),
+      clear: async () => {
+        await s.delete("creating");
+        await s.delete("outcome");
+      },
     };
   }
 }
@@ -174,9 +190,9 @@ export async function refreshAccountTokens(env: Env, accountId: string): Promise
       console.warn(`Early ${platform.name} token refresh for account ${account.id} failed; using the current token: ${msg(e)}`);
       return { ok: true, tokens: account.tokens };
     }
-    // Keep the publisher's verdict (e.g. a 5xx is worth retrying); anything else means the login is gone.
-    const retryable = e instanceof PlatformError ? e.retryable : false;
-    const reconnect = e instanceof PlatformError ? e.reconnect : true;
+    // The publisher says when the login is gone; anything else (a network error) is worth retrying.
+    const retryable = e instanceof PlatformError ? e.retryable : true;
+    const reconnect = e instanceof PlatformError ? e.reconnect : false;
     const message = `Couldn't refresh the ${platform.name} login: ${msg(e)}${reconnect ? ". Reconnect the account." : ""}`;
     return { ok: false, message, retryable, reconnect };
   }
@@ -193,6 +209,8 @@ export async function refreshAccountTokens(env: Env, accountId: string): Promise
 export async function runDelivery(env: Env, deliveryId: string, steps = 1, journal: StepJournal = NO_JOURNAL): Promise<number | null> {
   const d = await env.DB.prepare("SELECT * FROM deliveries WHERE id = ?").bind(deliveryId).first<DeliveryRow>();
   if (!d || d.status === "published" || d.status === "failed") {
+    // An earlier run may have recorded the delivery and then failed to update its post.
+    if (d) await refreshPostStatus(env, d.post_id);
     await journal.clear();
     return null;
   }
@@ -209,7 +227,15 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1, journ
       if (!claimed.meta.changes) return null;
       await refreshPostStatus(env, post.id);
     }
-    let result = await attempt(env, d, post);
+    // A create request went out and this object stopped before saving the answer (a deploy, a crash):
+    // the post may be live, so sending it again could publish it twice.
+    let result: StepResult = (await journal.createUnconfirmed())
+      ? {
+          kind: "error",
+          message: "Publishing was interrupted before the platform confirmed the post. It may have been published: check your profile before retrying, so it isn't posted twice.",
+          retryable: false,
+        }
+      : await attempt(env, d, post, journal);
     if (result.kind === "wait" && steps >= MAX_STEPS)
       result = { kind: "error", message: "The platform kept processing for too long. Try again later.", retryable: false };
     outcome = { result, attempts: d.attempts + (result.kind === "error" ? 1 : 0), at: Date.now() };
@@ -220,20 +246,22 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1, journ
   return next;
 }
 
-/** Call the platform. Never throws: every failure becomes an error step. */
-async function attempt(env: Env, d: DeliveryRow, post: PostRow): Promise<StepResult> {
+/**
+ * Call the platform; its failures become error steps. Throws when D1 or another binding is
+ * unavailable before the platform was called: the alarm then runs this same step again with
+ * its saved state, so a post that is already uploaded or processing is not started over.
+ */
+async function attempt(env: Env, d: DeliveryRow, post: PostRow, journal: StepJournal): Promise<StepResult> {
+  let platform: Platform | null;
+  let account: AccountRecord | null;
+  let app: AppCreds;
+  let input: PublishInput;
   try {
-    const platform = getPlatform(d.platform);
+    platform = getPlatform(d.platform);
     if (!platform) throw new PlatformError(`Unknown platform ${d.platform}`);
-    let account;
-    try {
-      account = await getAccount(env, d.account_id);
-    } catch {
-      // The saved login can't be decrypted (ENCRYPTION_KEY changed or lost): retrying can't help.
-      throw new PlatformError("Can't read this account's saved login (was ENCRYPTION_KEY changed?). Reconnect the account.", false, true);
-    }
+    account = await getAccount(env, d.account_id);
     if (!account) throw new PlatformError("This account was disconnected.");
-    const app = (await getAppCreds(env, d.platform)) ?? {};
+    app = (await getAppCreds(env, d.platform)) ?? {};
 
     if (platform.refresh && refreshDue(platform, account.tokens)) {
       const r = await deliveryStub(env, `account:${account.id}`).refreshAccount(account.id);
@@ -244,18 +272,29 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow): Promise<StepRes
     const mediaIds = JSON.parse(post.media_ids) as string[];
     const media = await mediaRefs(env, await getMediaRows(env, mediaIds));
     const options = (JSON.parse(post.options || "{}") as Record<string, unknown>)[d.platform] as Record<string, unknown> | undefined;
+    input = { text: post.text, media, options: options ?? {}, state: JSON.parse(d.state || "{}") };
+  } catch (e) {
+    // The saved login can't be decrypted (ENCRYPTION_KEY changed or lost): retrying can't help.
+    if (e instanceof DecryptError)
+      return { kind: "error", message: "Can't read this account's saved login (was ENCRYPTION_KEY changed?). Reconnect the account.", retryable: false, reconnect: true };
+    if (e instanceof PlatformError) return { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect, keepState: true };
+    throw e;
+  }
 
+  const target = account;
+  try {
     return await platform.publish(
       {
         env,
         app,
-        account,
+        account: target,
         saveTokens: async (t) => {
-          account.tokens = t;
-          await saveAccountTokens(env, account.id, t);
+          target.tokens = t;
+          await saveAccountTokens(env, target.id, t);
         },
+        beforeCreate: () => journal.markCreate(),
       },
-      { text: post.text, media, options: options ?? {}, state: JSON.parse(d.state || "{}") },
+      input,
     );
   } catch (e) {
     return e instanceof PlatformError
@@ -295,7 +334,7 @@ async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOu
       await finish({
         attempts,
         error: result.message,
-        state: "{}",
+        state: retry && result.keepState ? d.state : "{}",
         status: retry ? "running" : "failed",
       });
       if (!retry) await refreshPostStatus(env, d.post_id);

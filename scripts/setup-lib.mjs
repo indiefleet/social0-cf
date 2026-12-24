@@ -33,6 +33,15 @@ export function parseSecretNames(stdout) {
 }
 
 /**
+ * True when a failed deploy says R2 is off for the account. The word "R2" alone proves nothing:
+ * wrangler lists the R2 bucket among the Worker's bindings whatever the failure was.
+ * @param {string} output
+ */
+export function r2Disabled(output) {
+  return /10042|enable R2/i.test(output);
+}
+
+/**
  * Which secrets to write. ENCRYPTION_KEY is written only when the Worker has none: replacing it
  * makes every stored token and app key undecryptable. ADMIN_PASSWORD is written when one was
  * typed, or generated when there is none yet; an empty answer on a re-run keeps the current one.

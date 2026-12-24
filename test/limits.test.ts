@@ -1,0 +1,49 @@
+// Posts a publisher is certain to refuse or cut are refused when they're written, not at publish time.
+import { beforeEach, expect, it, vi } from "vitest";
+import { testEnv } from "./helpers/env";
+import type { Env } from "../src/env";
+
+vi.mock("../src/scheduler/delivery", () => ({ scheduleDelivery: async () => {}, cancelDelivery: async () => {}, abandonDelivery: async () => {} }));
+const { validatePost } = await import("../src/lib/posts");
+const { upsertAccounts } = await import("../src/lib/store");
+
+let env: Env;
+beforeEach(() => void (env = testEnv().env));
+
+async function check(platform: "x" | "bluesky" | "linkedin" | "threads" | "instagram" | "tiktok", text: string, files: [mime: string, size: number][] = []) {
+  const [a] = await upsertAccounts(env, platform, [{ platformUserId: platform, username: "u", displayName: null, avatarUrl: null, tokens: { accessToken: "t" } }]);
+  const mediaIds: string[] = [];
+  for (const [mime, size] of files) {
+    const id = crypto.randomUUID();
+    mediaIds.push(id);
+    await env.DB.prepare("INSERT INTO media (id, r2_key, filename, mime, size, created_at) VALUES (?, 'k', 'f', ?, ?, 1)").bind(id, mime, size).run();
+  }
+  return validatePost(env, { text, mediaIds, accountIds: [a.id], scheduledAt: null });
+}
+
+const MB = 1024 * 1024;
+
+it("refuses text the publisher would cut or reject for its length", async () => {
+  const family = "👨‍👩‍👧‍👦"; // one character on screen, 11 as these networks' publishers count
+  await expect(check("threads", "a".repeat(480) + family.repeat(5))).rejects.toThrow(/Threads allows 500/);
+  await expect(check("linkedin", "a".repeat(2990) + family)).rejects.toThrow(/LinkedIn allows 3000/);
+  await expect(check("tiktok", "a".repeat(2195) + family, [["video/mp4", MB]])).rejects.toThrow(/TikTok allows 2200/);
+  await expect(check("threads", "a".repeat(500))).resolves.toHaveLength(1);
+  await expect(check("x", "a".repeat(279) + family)).resolves.toHaveLength(1);
+});
+
+it("refuses media the publisher always rejects", async () => {
+  await expect(check("bluesky", "t", [["image/jpeg", 2_000_001]])).rejects.toThrow(/Bluesky/);
+  await expect(check("x", "t", [["image/png", 5 * MB + 1]])).rejects.toThrow(/X/);
+  await expect(check("x", "t", [["image/gif", MB], ["image/png", MB]])).rejects.toThrow(/GIF/);
+  await expect(check("linkedin", "t", [["image/webp", MB]])).rejects.toThrow(/LinkedIn/);
+  await expect(check("linkedin", "t", [["video/quicktime", MB]])).rejects.toThrow(/LinkedIn/);
+});
+
+it("still takes media the publishers accept", async () => {
+  await expect(check("x", "t", [["image/gif", 15 * MB]])).resolves.toHaveLength(1);
+  await expect(check("bluesky", "t", [["image/jpeg", 2_000_000]])).resolves.toHaveLength(1);
+  await expect(check("bluesky", "t", [["video/mp4", 90 * MB]])).resolves.toHaveLength(1);
+  await expect(check("linkedin", "t", [["video/mp4", 90 * MB]])).resolves.toHaveLength(1);
+  await expect(check("instagram", "t", [["image/jpeg", 8 * MB]])).resolves.toHaveLength(1);
+});

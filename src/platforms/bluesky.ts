@@ -451,6 +451,7 @@ async function run(ctx: PlatformCtx, input: PublishInput, force: boolean): Promi
   if (facets.length) record.facets = facets;
   if (embed) record.embed = embed;
 
+  await ctx.beforeCreate?.();
   return publishRecord(ctx, session, { rkey: newTid(), record, tries: 0 });
 }
 
@@ -494,8 +495,10 @@ export const bluesky: Platform = {
         return await run(ctx, input, true);
       }
     } catch (e) {
-      if (e instanceof PlatformError) return { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect || undefined };
-      return { kind: "error", message: e instanceof Error ? e.message : "Bluesky publish failed", retryable: true };
+      // An unconfirmed post must be retried under the same rkey: starting over could post it twice.
+      const keepState = !!(input.state as { post?: PendingPost }).post || undefined;
+      if (e instanceof PlatformError) return { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect || undefined, keepState };
+      return { kind: "error", message: e instanceof Error ? e.message : "Bluesky publish failed", retryable: true, keepState };
     }
   },
   limits: { maxChars: MAX_GRAPHEMES, maxImages: 4, allowsVideo: true, textOnly: true },

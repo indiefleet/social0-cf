@@ -36,7 +36,9 @@ export const facebook: Platform = {
       const long = await graph(
         `${BASE}/oauth/access_token?${q({ grant_type: "fb_exchange_token", client_id: app.appId, client_secret: app.appSecret, fb_exchange_token: short.data.access_token })}`,
       );
-      const userToken: string = long.ok && long.data.access_token ? long.data.access_token : short.data.access_token;
+      // Page tokens made from the short-lived token would stop working within hours.
+      if (!long.ok || !long.data.access_token) throw new Error(mapMetaError(long.status, long.data, "Facebook did not return a long-lived token").message);
+      const userToken: string = long.data.access_token;
       const pages = await graph(`${BASE}/me/accounts?fields=id,name,access_token,picture.type(large){url}&limit=100`, { token: userToken });
       if (!pages.ok) throw new Error(mapMetaError(pages.status, pages.data, "Could not list your Facebook Pages").message);
       const list: any[] = (pages.data.data ?? []).filter((p: any) => p?.id && p?.access_token);
@@ -69,14 +71,18 @@ export const facebook: Platform = {
           if (!r.ok || !r.data.id) return failFrom(r.status, r.data, "Facebook rejected a photo. Nothing was posted.");
           attached.push({ media_fbid: r.data.id });
         }
+        await ctx.beforeCreate?.();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, attached_media: attached } });
       } else if (images.length === 1) {
+        await ctx.beforeCreate?.();
         res = await graph(`${BASE}/${pageId}/photos`, { token, bearer: true, body: { url: images[0].url, caption: message } });
       } else if (video) {
+        await ctx.beforeCreate?.();
         res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
       } else {
         // The runner passes this platform's own options (platform_options.facebook on /v1).
         const link = typeof input.options.link === "string" && /^https?:\/\//i.test(input.options.link.trim()) ? input.options.link.trim() : undefined;
+        await ctx.beforeCreate?.();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link } });
       }
       // This request creates the post and has no idempotency key: if Facebook errored on its side,
