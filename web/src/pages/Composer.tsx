@@ -5,7 +5,7 @@ import type { CreatePost, MediaDTO, PostDTO } from "../../../src/shared/api";
 import { api, uploadMedia } from "../lib/api";
 import { fromLocalInput, toLocalInput, useApp } from "../lib/app";
 import { fitImage, fmtMB } from "../lib/image";
-import { countChars, imageByteCap, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
+import { countChars, countFor, imageByteCap, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
 import { AccountAvatar } from "../components/PlatformIcon";
 import { ErrorBox, Field, PageHeader, Spinner, button, card, cx, inputCls, useToast } from "../components/ui";
 
@@ -83,7 +83,7 @@ export default function Composer() {
   const tooBig = selPlatforms.filter((p) => media.some((i) => i.mime.startsWith("image/") && i.media!.size > imageByteCap([p.id], i.mime)));
   if (tooBig.length)
     warnings.push(`Some images are too large for ${tooBig.map((p) => p.name).join(", ")}. Remove and re-add them with these accounts selected to compress them.`);
-  const over = selPlatforms.filter((p) => n > p.limits.maxChars);
+  const over = selPlatforms.filter((p) => countFor(p.id, text) > p.limits.maxChars);
 
   async function addFiles(files: FileList | null) {
     if (!files) return;
@@ -212,7 +212,7 @@ export default function Composer() {
           <span className="text-xs text-text-subtle">Images are shrunk to {fmtMB(imageByteCap(selIds, "image/jpeg"))} automatically. Videos up to 100 MB.</span>
           <div className="ml-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums" aria-live="polite">
             {selPlatforms.length === 0 ? <span className="text-text-subtle">{n} characters</span> : selPlatforms.map((p) => (
-              <span key={p.id} className={n > p.limits.maxChars ? "font-semibold text-danger" : "text-text-muted"}>{p.name} {n}/{p.limits.maxChars}</span>
+              <span key={p.id} className={countFor(p.id, text) > p.limits.maxChars ? "font-semibold text-danger" : "text-text-muted"}>{p.name} {countFor(p.id, text)}/{p.limits.maxChars}</span>
             ))}
           </div>
         </div>

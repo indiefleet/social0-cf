@@ -2,6 +2,7 @@ import type { Env } from "../env";
 import { getPlatform } from "../platforms";
 import type { CreatePost, PostDTO, PostStatus } from "../shared/api";
 import { abandonDelivery, cancelDelivery, scheduleDelivery } from "../scheduler/delivery";
+import { countFor, mediaProblem } from "../shared/limits";
 import { addEvent, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, selectIn, type PostRow } from "./store";
 
 export class InputError extends Error {}
@@ -23,12 +24,14 @@ export async function validatePost(env: Env, input: CreatePost): Promise<Account
   for (const a of accounts) {
     const p = getPlatform(a.platform);
     if (!p) continue;
-    const graphemes = [...new Intl.Segmenter().segment(input.text)].length;
-    if (graphemes > p.limits.maxChars) throw new InputError(`${p.name} allows ${p.limits.maxChars} characters; this post has ${graphemes}.`);
+    const chars = countFor(p.id, input.text);
+    if (chars > p.limits.maxChars) throw new InputError(`${p.name} allows ${p.limits.maxChars} characters; this post has ${chars}.`);
     if (!p.limits.textOnly && !media.length) throw new InputError(`${p.name} needs an image or video.`);
     if (images > p.limits.maxImages) throw new InputError(`${p.name} allows up to ${p.limits.maxImages} images.`);
     if (videos && !p.limits.allowsVideo) throw new InputError(`${p.name} can't post video here.`);
     if (videos > 1 || (videos && images)) throw new InputError("Attach one video, or images only.");
+    const problem = mediaProblem(p.id, media);
+    if (problem) throw new InputError(`${p.name} ${problem}`);
   }
   if (input.scheduledAt != null && input.scheduledAt < Date.now() - 60_000) throw new InputError("That time is in the past.");
   return accounts;
@@ -60,8 +63,10 @@ export async function createPost(env: Env, input: CreatePost, base?: string): Pr
       ),
     );
   }
+  // In the same transaction: once the post is saved it will publish, so a later failure here would
+  // make the client send it again.
+  stmts.push(env.DB.prepare("INSERT INTO events (post_id, type, created_at) VALUES (?, ?, ?)").bind(id, status, t));
   await env.DB.batch(stmts);
-  await addEvent(env, id, input.draft ? "draft" : status, null);
   if (!input.draft) await armDeliveries(env, deliveryIds, runAt);
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
 }

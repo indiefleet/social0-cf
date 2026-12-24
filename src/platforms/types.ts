@@ -65,7 +65,8 @@ export type PublishInput = {
 export type StepResult =
   | { kind: "done"; platformPostId: string; url: string | null }
   | { kind: "wait"; afterMs: number; state: Record<string, unknown> }
-  | { kind: "error"; message: string; retryable: boolean; reconnect?: boolean };
+  /** `keepState`: retry from the saved state instead of from the beginning. */
+  | { kind: "error"; message: string; retryable: boolean; reconnect?: boolean; keepState?: boolean };
 
 export type PlatformCtx = {
   env: Env;
@@ -73,6 +74,11 @@ export type PlatformCtx = {
   account: AccountRecord;
   /** Persist refreshed tokens. */
   saveTokens(t: Tokens): Promise<void>;
+  /**
+   * Call right before a request that creates the post and can't be safely repeated. If this step
+   * is then cut off before its outcome is saved, the runner stops instead of sending it again.
+   */
+  beforeCreate?(): Promise<void>;
 };
 
 export type AppField = {

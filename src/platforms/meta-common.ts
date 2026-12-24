@@ -1,4 +1,4 @@
-import type { StepResult } from "./types";
+import { PlatformError, type StepResult } from "./types";
 
 /**
  * Graph API version for Facebook and Instagram. Meta removes a version two years after
@@ -36,6 +36,12 @@ export function mapMetaError(status: number, data: unknown, fallback?: string): 
   const reconnect = needsPerms || tokenDead;
   const retryable = !reconnect && (status >= 500 || status === 429 || TRANSIENT_CODES.has(code) || e.is_transient === true);
   return { message, retryable, reconnect };
+}
+
+/** A failed token request: transient failures are retried, anything else needs a new login. */
+export function refreshError(g: { status: number; data: unknown }, fallback: string): PlatformError {
+  const f = mapMetaError(g.status, g.data, fallback);
+  return new PlatformError(f.message, f.retryable, !f.retryable);
 }
 
 export function failFrom(status: number, data: unknown, fallback?: string): StepResult {
@@ -162,6 +168,9 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
         }
       : { kind: "wait", afterMs: PUBLISH_RECHECK_MS * pub, state: { phase: "main", id, n: 0, pub } };
   let publishing: { id: string; pub: number } | null = null;
+  /** Keep checking the container; one that may already be published ends as unconfirmed, never as "try again". */
+  const recheck = (): StepResult =>
+    st.pub && n >= MAX_POLLS ? unconfirmed(st.id!, MAX_PUBLISH_ATTEMPTS, "its status could not be read") : waitOrTimeout(st);
   try {
     const startMain = async (childIds: string[]): Promise<StepResult> => {
       const r = await create(plan.main(childIds));
@@ -203,7 +212,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     }
     const s = readStatus(api.label, api.statusField, g);
     if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
-    if (s === "pending") return pub && n >= MAX_POLLS ? unconfirmed(id, MAX_PUBLISH_ATTEMPTS, "its status could not be read") : waitOrTimeout(st);
+    if (s === "pending") return recheck();
 
     publishing = { id, pub: pub + 1 };
     const p = await graph(`${api.base}/${api.userId}/${api.publishPath}`, {
@@ -226,6 +235,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     const why = e instanceof Error ? e.message : String(e);
     // The publish request may have reached Meta: re-check the same container rather than start over.
     if (publishing) return unconfirmed(publishing.id, publishing.pub, why);
+    if (st.pub) return recheck();
     return { kind: "error", message: why, retryable: true };
   }
 }

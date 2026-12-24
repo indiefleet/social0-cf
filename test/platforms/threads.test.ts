@@ -168,3 +168,47 @@ describe("threads module", () => {
     expect(r.kind).toBe("error");
   });
 });
+
+describe("no double posts after an unconfirmed publish", () => {
+  const step = (state: Record<string, unknown>) =>
+    threads.publish({ app: {}, account: { platformUserId: "u1", tokens: { accessToken: "t" }, username: "me" } } as any, { text: "hi", media: [], options: {}, state });
+
+  it("a network error while re-checking the container never starts over", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("network down");
+    });
+    const r = await step({ phase: "main", id: "c1", n: 0, pub: 1 });
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "main", id: "c1", pub: 1 } });
+    const end = await step({ phase: "main", id: "c1", n: 120, pub: 1 });
+    expect(end).toMatchObject({ kind: "error", retryable: false });
+    expect((end as { message: string }).message).toMatch(/may have been published/);
+  });
+});
+
+describe("Meta tokens", () => {
+  it("a 5xx on refresh is retryable; a dead token asks for a reconnect", async () => {
+    for (const p of [threads, (await import("../../src/platforms/instagram")).instagram]) {
+      const refresh = () => p.refresh!({ app: {}, tokens: { accessToken: "t" }, account: {} as any });
+      vi.stubGlobal("fetch", async () => json({}, 503));
+      await expect(refresh()).rejects.toMatchObject({ retryable: true, reconnect: false });
+      vi.stubGlobal("fetch", async () => json({ error: { code: 190, message: "dead" } }, 400));
+      await expect(refresh()).rejects.toMatchObject({ retryable: false, reconnect: true });
+    }
+  });
+
+  it("connecting fails when only a one-hour token came back, instead of saving an account that dies within the hour", async () => {
+    const { instagram } = await import("../../src/platforms/instagram");
+    const { facebook } = await import("../../src/platforms/facebook");
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (/exchange_token/.test(url)) return json({ error: { message: "Please retry", code: 2 } }, 500);
+      if (/oauth\/access_token/.test(url)) return json({ access_token: "short", user_id: 1 });
+      if (/me\/accounts/.test(url)) return json({ data: [{ id: "1", access_token: "p" }] });
+      return json({ id: "1", user_id: "1", username: "me" });
+    });
+    for (const p of [threads, instagram, facebook]) {
+      if (p.connect.kind !== "oauth") throw new Error();
+      const a = { app: { appId: "i", appSecret: "s" }, redirectUri: "https://h/cb", code: "c", codeVerifier: "v", params: new URLSearchParams() };
+      await expect(p.connect.exchange(a), p.id).rejects.toThrow(/Please retry/);
+    }
+  });
+});

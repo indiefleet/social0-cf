@@ -264,3 +264,20 @@ describe("no double posts", () => {
     expect(await bluesky.publish(ctx(), input())).toMatchObject({ kind: "error", retryable: true });
   });
 });
+
+describe("an unconfirmed post keeps its rkey", () => {
+  const post = { rkey: "3kabc", record: { text: "hi" }, tries: 1 };
+  const step = (c: PlatformCtx) => bluesky.publish(c, { text: "hi", media: [], options: {}, state: { post } });
+
+  it("when the session can't be renewed right now", async () => {
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 503 }));
+    expect(await step(ctx({ accessToken: jwt(1) }))).toMatchObject({ kind: "error", retryable: true, keepState: true });
+  });
+
+  it("when the re-send is rate limited", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.includes("getRecord") ? new Response(JSON.stringify({ error: "RecordNotFound" }), { status: 400 }) : new Response("{}", { status: 429 }),
+    );
+    expect(await step(ctx())).toMatchObject({ kind: "error", retryable: true, keepState: true });
+  });
+});

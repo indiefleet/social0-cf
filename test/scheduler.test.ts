@@ -258,7 +258,7 @@ describe("long-lived token refresh window", () => {
   });
 
   it("a failed refresh of a token that is about to expire still fails and asks for a reconnect", async () => {
-    fake.refresh.mockRejectedValue(new Error("Threads token refresh failed"));
+    fake.refresh.mockRejectedValue(new PlatformError("Threads token refresh failed", false, true));
     const p = await publishWith("threads", lasting(60_000));
     expect(fake.publish).not.toHaveBeenCalled();
     expect(deliveries(p.id)[0]).toMatchObject({ status: "failed" });
@@ -487,5 +487,149 @@ describe("refreshAccountTokens", () => {
     await obj(p.deliveries[0].id).alarm();
     expect(fake.publish.mock.calls[0][0].account.tokens.accessToken).toBe("new");
     expect(post(p.id).status).toBe("published");
+  });
+});
+
+describe("a step that is interrupted or can't start", () => {
+  const upload = (state: Record<string, unknown>): StepResult => ({ kind: "wait", afterMs: 5000, state });
+
+  it("does not send the post again when the object restarts after the create request went out", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const id = p.deliveries[0].id;
+    let sent = 0;
+    fake.publish.mockImplementation(async (ctx: { beforeCreate?: () => Promise<void> }) => {
+      await ctx.beforeCreate?.();
+      if (++sent > 1) return { kind: "done", platformPostId: "p2", url: null };
+      return new Promise(() => {}); // the platform took it, but this object died before the answer
+    });
+    void obj(id).alarm();
+    await vi.waitFor(() => expect(sent).toBe(1));
+    await obj(id).alarm(); // the runtime re-runs the alarm
+    expect(sent).toBe(1);
+    expect(deliveries(p.id)[0]).toMatchObject({ status: "failed" });
+    expect(deliveries(p.id)[0].error).toMatch(/may have been published/);
+  });
+
+  it("a create the platform refused is still retried", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const id = p.deliveries[0].id;
+    fake.publish.mockImplementationOnce(async (ctx: { beforeCreate?: () => Promise<void> }) => {
+      await ctx.beforeCreate?.();
+      return { kind: "error", message: "429", retryable: true };
+    });
+    await obj(id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("running");
+    await obj(id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("published");
+  });
+
+  it("keeps the saved progress when D1 fails before the platform is called", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const id = p.deliveries[0].id;
+    fake.publish.mockResolvedValueOnce(upload({ phase: "status", publishId: "v1" }));
+    await obj(id).alarm();
+    env.DB.failNext = /^SELECT value FROM settings/; // app keys
+    await obj(id).alarm();
+    await obj(id).alarm();
+    expect(fake.publish.mock.calls.at(-1)![1].state).toEqual({ phase: "status", publishId: "v1" });
+  });
+
+  it("keeps the saved progress when a token refresh fails for now", async () => {
+    const acc = await account("x", "u1", { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + HOUR });
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const id = p.deliveries[0].id;
+    fake.publish.mockResolvedValueOnce(upload({ phase: "status", publishId: "v1" }));
+    await obj(id).alarm();
+    vi.useFakeTimers({ now: Date.now() + HOUR, toFake: ["Date"] });
+    fake.refresh.mockRejectedValueOnce(new PlatformError("X is down", true));
+    await obj(id).alarm();
+    fake.refresh.mockResolvedValue({ accessToken: "b", refreshToken: "r2", expiresAt: Date.now() + HOUR });
+    await obj(id).alarm();
+    expect(fake.publish.mock.calls.at(-1)![1].state).toEqual({ phase: "status", publishId: "v1" });
+  });
+
+  it("a D1 error while loading the account is retried, not reported as a lost ENCRYPTION_KEY", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    env.DB.failNext = /^SELECT \* FROM accounts WHERE id/;
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("running");
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("published");
+  });
+
+  it("a network error during a token refresh is retried and keeps the account connected", async () => {
+    const acc = await account("x", "u1", { accessToken: "a", refreshToken: "r", expiresAt: Date.now() - 1000 });
+    fake.refresh.mockRejectedValueOnce(new TypeError("fetch failed"));
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    await obj(p.deliveries[0].id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("running");
+    expect(env.DB.rows<Row>("SELECT status FROM accounts")[0].status).toBe("active");
+  });
+});
+
+describe("post status after a delivery finishes", () => {
+  it("catches up when the status update failed right after the delivery was recorded", async () => {
+    const acc = await account();
+    const p = await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null });
+    const id = p.deliveries[0].id;
+    let done = false;
+    env.DB.beforeExec = (sql) => {
+      if (/^UPDATE deliveries SET status = \?, platform_post_id/.test(sql)) done = true;
+      else if (done && /^UPDATE posts SET status/.test(sql)) {
+        env.DB.beforeExec = null;
+        throw new Error("D1_ERROR: boom");
+      }
+    };
+    await obj(id).alarm();
+    expect(deliveries(p.id)[0].status).toBe("published");
+    await obj(id).alarm();
+    expect(post(p.id).status).toBe("published");
+    expect(fake.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("two deliveries finishing together can't leave the post publishing", async () => {
+    const t = Date.now();
+    env.DB.sqlite.exec(`
+      INSERT INTO posts (id, status, created_at, updated_at) VALUES ('p', 'publishing', ${t}, ${t});
+      INSERT INTO deliveries (id, post_id, account_id, platform, status, updated_at, published_at) VALUES ('d1', 'p', 'a1', 'x', 'published', ${t}, ${t});
+      INSERT INTO deliveries (id, post_id, account_id, platform, status, updated_at) VALUES ('d2', 'p', 'a2', 'bluesky', 'running', ${t});
+    `);
+    // d2 finishes and updates the post between d1 reading the deliveries and writing the post.
+    let other: Promise<unknown> | null = null;
+    const prepare = env.DB.prepare.bind(env.DB);
+    (env.DB as { prepare: unknown }).prepare = (sql: string) => {
+      const s = prepare(sql) as any;
+      if (other || !/^UPDATE posts SET status/.test(sql)) return s;
+      const bind = s.bind.bind(s);
+      s.bind = (...a: unknown[]) => {
+        const b = bind(...a);
+        const run = b.run.bind(b);
+        b.run = async () => {
+          env.DB.sqlite.exec(`UPDATE deliveries SET status = 'published', published_at = ${t} WHERE id = 'd2'`);
+          other = refreshPostStatus(env, "p");
+          await other;
+          return run();
+        };
+        return b;
+      };
+      other = Promise.resolve();
+      return s;
+    };
+    await refreshPostStatus(env, "p");
+    expect(post("p").status).toBe("published");
+  });
+});
+
+describe("createPost", () => {
+  it("saves nothing when it fails, so a client that tries again doesn't post twice", async () => {
+    const acc = await account();
+    env.DB.failNext = /^INSERT INTO events/;
+    await createPost(env, { text: "hi", mediaIds: [], accountIds: [acc], scheduledAt: null }).catch(() => {});
+    expect(env.DB.rows("SELECT * FROM posts")).toHaveLength(0);
   });
 });

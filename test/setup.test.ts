@@ -1,4 +1,8 @@
 // The guided setup script's decisions (scripts/setup-lib.mjs).
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { command, parseSecretNames, planSecrets } from "../scripts/setup-lib.mjs";
 
@@ -45,5 +49,37 @@ describe("command", () => {
       args: [],
       shell: true,
     });
+  });
+});
+
+describe.skipIf(process.platform === "win32")("scripts/setup.mjs", () => {
+  /** Runs the real script against stand-in npm/npx programs, answering the password prompt with Enter. */
+  function setup(npx: string) {
+    const bin = mkdtempSync(join(tmpdir(), "s0-setup-"));
+    try {
+      writeFileSync(join(bin, "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(bin, "npx"), `#!/bin/sh\n${npx}\n`, { mode: 0o755 });
+      return spawnSync(process.execPath, ["scripts/setup.mjs"], { input: "\n", encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    } finally {
+      rmSync(bin, { recursive: true });
+    }
+  }
+
+  it("never saves a generated password it doesn't show, when a later secret fails", () => {
+    const r = setup(`case "$*" in
+      *"secret list"*) echo "[]";;
+      *"put ADMIN_PASSWORD"*) echo SAVED_PASSWORD;;
+      *"put ENCRYPTION_KEY"*) exit 1;;
+    esac`);
+    expect(r.status).toBe(1);
+    expect(r.stdout.includes("SAVED_PASSWORD")).toBe(r.stdout.includes("Generated admin password"));
+  });
+
+  it("blames R2 only when Cloudflare says R2 is off", () => {
+    const table = "env.MEDIA (social0-media)   R2 Bucket";
+    const other = setup(`case "$*" in *deploy*) echo "${table}"; echo "You need to register a workers.dev subdomain" >&2; exit 1;; esac`);
+    expect(other.stderr).not.toMatch(/R2 isn't enabled/);
+    const r2 = setup(`case "$*" in *deploy*) echo "${table}"; echo "Please enable R2 through the Cloudflare Dashboard. [code: 10042]" >&2; exit 1;; esac`);
+    expect(r2.stderr).toMatch(/R2 isn't enabled/);
   });
 });

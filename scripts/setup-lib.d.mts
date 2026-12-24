@@ -4,3 +4,4 @@ export function planSecrets(a: {
   existing: Set<string> | null;
   typedPassword: string;
 }): { ok: false } | { ok: true; password: "typed" | "generate" | "keep"; encryptionKey: "generate" | "keep" };
+export function r2Disabled(output: string): boolean;

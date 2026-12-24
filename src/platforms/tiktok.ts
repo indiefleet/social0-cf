@@ -1,4 +1,4 @@
-import type { Platform, ConnectedAccount, StepResult, Tokens } from "./types";
+import { PlatformError, type Platform, type ConnectedAccount, type StepResult, type Tokens } from "./types";
 import { truncate } from "./meta-common";
 
 const API = "https://open.tiktokapis.com/v2";
@@ -98,7 +98,10 @@ const apiError = (status: number, data: any): StepResult => ({
 const isErr = (data: any) => !!data?.error?.code && data.error.code !== "ok";
 
 function tokensFrom(data: any, prev?: Tokens): Tokens {
-  if (!data?.access_token) throw new Error(data?.error_description || data?.error || "TikTok token request failed");
+  if (!data?.access_token) {
+    const transient = data.status === 429 || data.status >= 500;
+    throw new PlatformError(data.error_description || data.error || "TikTok token request failed", transient, !transient);
+  }
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token ?? prev?.refreshToken ?? null,
@@ -112,7 +115,7 @@ async function tokenCall(app: Record<string, string>, extra: Record<string, stri
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_key: app.clientKey, client_secret: app.clientSecret, ...extra }),
   });
-  return parseTikTokJson(await res.text());
+  return { ...parseTikTokJson(await res.text()), status: res.status };
 }
 
 type UploadState = {
@@ -172,7 +175,7 @@ export const tiktok: Platform = {
     },
   },
   async refresh({ app, tokens }) {
-    if (!tokens.refreshToken) throw new Error("TikTok refresh failed. Reconnect the account.");
+    if (!tokens.refreshToken) throw new PlatformError("TikTok refresh failed. Reconnect the account.", false, true);
     const data = await tokenCall(app, { grant_type: "refresh_token", refresh_token: tokens.refreshToken });
     return tokensFrom(data, tokens);
   },
@@ -227,7 +230,11 @@ export const tiktok: Platform = {
         const { size, chunkSize, total, uploadUrl } = st as Required<UploadState>;
         let next = st.next ?? 0;
         const stop = Math.min(total, next + CHUNKS_PER_STEP);
+        // Once TikTok has the last chunk it publishes the video, even if its answer got lost. Then only
+        // the status can tell: starting over would post the video twice.
+        const checkStatus = (): StepResult => ({ kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } });
         for (; next < stop; next++) {
+          const maybeSent = next === total - 1 && (st.fails ?? 0) > 0;
           const { start, end } = chunkRange(size, chunkSize, total, next);
           // One chunk in memory at a time: the PUT needs a known length.
           const body = await new Response(await video.open({ offset: start, length: end - start + 1 })).arrayBuffer();
@@ -243,15 +250,16 @@ export const tiktok: Platform = {
           }
           if (!res || res.status >= 500 || res.status === 429) {
             const fails = (st.fails ?? 0) + 1;
-            if (fails > 4) return { kind: "error", retryable: true, message: "TikTok upload kept failing. Try again." };
+            if (fails > 4) return maybeSent ? checkStatus() : { kind: "error", retryable: true, message: "TikTok upload kept failing. Try again." };
             return { kind: "wait", afterMs: 5000, state: { ...st, next, fails } };
           }
           if (res.status !== 201 && res.status !== 206 && res.status !== 200) {
+            if (maybeSent) return checkStatus();
             return { kind: "error", retryable: false, message: `TikTok rejected an upload chunk (HTTP ${res.status}).` };
           }
         }
         if (next < total) return { kind: "wait", afterMs: 200, state: { ...st, next, fails: 0 } };
-        return { kind: "wait", afterMs: 5000, state: { phase: "status", publishId: st.publishId, n: 0 } };
+        return checkStatus();
       }
 
       // Every chunk is uploaded, so TikTok is already publishing this video. A retryable error here

@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline/promises";
-import { command, parseSecretNames, planSecrets } from "./setup-lib.mjs";
+import { command, parseSecretNames, planSecrets, r2Disabled } from "./setup-lib.mjs";
 
 /** Run npm/npx. `input` is written to stdin (secrets go in this way, never as arguments). */
 function run(bin, args, { input, capture = false } = {}) {
@@ -52,7 +52,7 @@ async function main() {
   process.stdout.write(dep.stdout);
   process.stderr.write(dep.stderr);
   if (dep.status !== 0) {
-    if (/R2|10042/i.test(dep.stdout + dep.stderr))
+    if (r2Disabled(dep.stdout + dep.stderr))
       console.error("\nR2 isn't enabled on this account yet. Open dash.cloudflare.com > R2 > Purchase R2 (it's $0 on the free tier, Cloudflare asks for a card), then run `npm run setup` again.");
     process.exit(1);
   }
@@ -69,17 +69,18 @@ async function main() {
     process.exit(1);
   }
 
+  // The password goes last: a generated one is shown only below, so nothing may fail after it is saved.
+  if (plan.encryptionKey === "generate") {
+    if (wrangler(["secret", "put", "ENCRYPTION_KEY"], { input: randomBytes(32).toString("base64") }).status !== 0) process.exit(1);
+  } else {
+    console.log("Keeping your existing ENCRYPTION_KEY (replacing it would make your connected accounts unreadable).");
+  }
   let generated = null;
   if (plan.password !== "keep") {
     const password = plan.password === "typed" ? typedPassword : (generated = randomBytes(15).toString("base64url"));
     if (wrangler(["secret", "put", "ADMIN_PASSWORD"], { input: password }).status !== 0) process.exit(1);
   } else {
     console.log("Keeping your current admin password.");
-  }
-  if (plan.encryptionKey === "generate") {
-    if (wrangler(["secret", "put", "ENCRYPTION_KEY"], { input: randomBytes(32).toString("base64") }).status !== 0) process.exit(1);
-  } else {
-    console.log("Keeping your existing ENCRYPTION_KEY (replacing it would make your connected accounts unreadable).");
   }
 
   if (generated) console.log(`\nGenerated admin password: \x1b[1m${generated}\x1b[0m  (save it in your password manager now)`);

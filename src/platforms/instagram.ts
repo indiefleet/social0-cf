@@ -1,6 +1,6 @@
 import { META_REFRESH_AHEAD_MS } from "./meta-common";
 import type { Platform, ConnectedAccount, MediaRef } from "./types";
-import { containerStep, graph, GRAPH_VERSION, mapMetaError, truncate, type ContainerPlan } from "./meta-common";
+import { containerStep, graph, GRAPH_VERSION, mapMetaError, refreshError, truncate, type ContainerPlan } from "./meta-common";
 
 const BASE = `https://graph.instagram.com/${GRAPH_VERSION}`;
 const isVideo = (m: MediaRef) => m.mime.startsWith("video/");
@@ -86,15 +86,13 @@ export const instagram: Platform = {
       const row = Array.isArray(short.data?.data) ? short.data.data[0] : short.data;
       if (!short.ok || !row?.access_token) throw new Error(mapMetaError(short.status, short.data, "Instagram token exchange failed").message);
       let token: string = row.access_token;
-      let expiresIn: number | undefined = 3600;
       const long = await graph(
         `https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(app.appSecret)}`,
         { token },
       );
-      if (long.ok && long.data.access_token) {
-        token = long.data.access_token;
-        expiresIn = long.data.expires_in;
-      }
+      // The first token lasts an hour: an account saved with it would stop working before most scheduled posts.
+      if (!long.ok || !long.data.access_token) throw new Error(mapMetaError(long.status, long.data, "Instagram did not return a long-lived token").message);
+      token = long.data.access_token;
       const me = await graph("https://graph.instagram.com/me?fields=user_id,id,username,name,profile_picture_url", { token, bearer: true });
       const id = me.data?.user_id ?? row.user_id ?? me.data?.id;
       if (!me.ok || !id) throw new Error(mapMetaError(me.status, me.data, "Could not load the Instagram profile").message);
@@ -104,7 +102,7 @@ export const instagram: Platform = {
           username: me.data.username ?? null,
           displayName: me.data.name ?? me.data.username ?? null,
           avatarUrl: me.data.profile_picture_url ?? null,
-          tokens: { accessToken: token, expiresAt: expiry(expiresIn) },
+          tokens: { accessToken: token, expiresAt: expiry(long.data.expires_in) },
         },
       ];
     },
@@ -114,7 +112,7 @@ export const instagram: Platform = {
   refreshAheadMs: META_REFRESH_AHEAD_MS,
   async refresh({ tokens }) {
     const r = await graph("https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token", { token: tokens.accessToken });
-    if (!r.ok || !r.data.access_token) throw new Error(mapMetaError(r.status, r.data, "Instagram token refresh failed").message);
+    if (!r.ok || !r.data.access_token) throw refreshError(r, "Instagram token refresh failed");
     return { ...tokens, accessToken: r.data.access_token, expiresAt: expiry(r.data.expires_in) };
   },
   async publish(ctx, input) {

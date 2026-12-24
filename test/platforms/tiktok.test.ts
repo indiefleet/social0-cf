@@ -193,3 +193,30 @@ describe("tiktok publish", () => {
     expect(decodeURIComponent(url)).toContain("user.info.basic,video.publish,video.upload");
   });
 });
+
+describe("last chunk with a lost answer", () => {
+  const last = { phase: "upload", publishId: "p1", uploadUrl: "https://up/x", size: 3 * MB, mime: "video/mp4", chunkSize: 3 * MB, total: 1, next: 0 };
+  const step = (state: Record<string, unknown>) => tiktok.publish(ctx, { text: "t", media: [video(3 * MB)], options: {}, state });
+
+  it("checks the status instead of failing or starting over, since TikTok may already have the whole video", async () => {
+    vi.stubGlobal("fetch", async () => json({}, 416));
+    expect(await step({ ...last, fails: 1 })).toMatchObject({ kind: "wait", state: { phase: "status", publishId: "p1" } });
+    vi.stubGlobal("fetch", async () => json({}, 503));
+    expect(await step({ ...last, fails: 4 })).toMatchObject({ kind: "wait", state: { phase: "status", publishId: "p1" } });
+  });
+
+  it("a first-time rejection is still final", async () => {
+    vi.stubGlobal("fetch", async () => json({}, 416));
+    expect(await step({ ...last, fails: 0 })).toMatchObject({ kind: "error", retryable: false });
+  });
+});
+
+describe("tiktok refresh", () => {
+  const refresh = () => tiktok.refresh!({ app: {}, tokens: { accessToken: "a", refreshToken: "r" }, account: {} as any });
+  it("a 5xx is retryable; a rejected refresh token asks for a reconnect", async () => {
+    vi.stubGlobal("fetch", async () => new Response("<html>bad gateway</html>", { status: 502 }));
+    await expect(refresh()).rejects.toMatchObject({ retryable: true, reconnect: false });
+    vi.stubGlobal("fetch", async () => json({ error: "invalid_grant", error_description: "Refresh token is invalid" }, 400));
+    await expect(refresh()).rejects.toMatchObject({ retryable: false, reconnect: true });
+  });
+});
