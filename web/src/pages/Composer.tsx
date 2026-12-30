@@ -23,11 +23,28 @@ type Item = { key: string; name: string; mime: string; preview: string; progress
 const VIDEO_TYPES: readonly string[] = UPLOAD_VIDEO_TYPES;
 const revoke = (i: Item) => { if (i.preview.startsWith("blob:")) URL.revokeObjectURL(i.preview); };
 
-export default function Composer() {
+/** What was being written when the session ended, so signing in again brings it back. */
+type Unsaved = {
+  text: string; picked: string[]; items: Item[]; privacy: string; options: Record<string, unknown>;
+  mode: "now" | "schedule"; when: string; opened: { updatedAt: number; when?: string; scheduledAt?: number } | null;
+};
+const unsavedKey = (editId: string | null) => `s0:unsaved:${editId ?? "new"}`;
+function takeUnsaved(editId: string | null): Unsaved | null {
+  const raw = sessionStorage.getItem(unsavedKey(editId));
+  sessionStorage.removeItem(unsavedKey(editId));
+  try { return raw ? JSON.parse(raw) : null; } catch { return null; }
+}
+
+/** One composer per post: "New post" clicked while editing kept the old text and its hidden options. */
+export default function ComposerPage() {
+  const editId = useSearchParams()[0].get("edit");
+  return <Composer key={editId ?? "new"} editId={editId} />;
+}
+
+function Composer({ editId }: { editId: string | null }) {
   const { boot, reload } = useApp();
   const toast = useToast();
   const nav = useNavigate();
-  const editId = useSearchParams()[0].get("edit");
   const tz = boot.timezone;
 
   const [text, setText] = useState("");
@@ -46,7 +63,16 @@ export default function Composer() {
   const [formErr, setFormErr] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const restored = useRef(false);
   useEffect(() => {
+    if (restored.current) return;
+    const u = takeUnsaved(editId);
+    if (u) {
+      restored.current = true;
+      setText(u.text); setPicked(new Set(u.picked)); setItems(u.items); setPrivacy(u.privacy); setOptions(u.options);
+      setMode(u.mode); setWhen(u.when); setOpened(u.opened); setLoading(false);
+      return;
+    }
     if (!editId) return;
     api<PostDTO>("GET", `/api/posts/${editId}`)
       .then((p) => {
@@ -66,6 +92,16 @@ export default function Composer() {
     // boot.accounts is only read to filter the loaded post once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editId, tz]);
+
+  const unsaved = useRef<Unsaved | null>(null);
+  unsaved.current = loading
+    ? null
+    : { text, picked: [...picked], items: items.filter((i) => i.media).map((i) => ({ ...i, preview: i.media!.url })), privacy, options, mode, when, opened };
+  useEffect(() => {
+    const keep = () => { if (unsaved.current) sessionStorage.setItem(unsavedKey(editId), JSON.stringify(unsaved.current)); };
+    window.addEventListener("s0:unauthed", keep);
+    return () => window.removeEventListener("s0:unauthed", keep);
+  }, [editId]);
 
   // Free the blob: previews when the composer goes away.
   const itemsRef = useRef(items);
@@ -92,13 +128,15 @@ export default function Composer() {
     warnings.push(`Some images are too large for ${tooBig.map((p) => p.name).join(", ")}. Remove and re-add them with these accounts selected to compress them.`);
   const over = selPlatforms.filter((p) => countFor(p.id, text) > p.limits.maxChars);
 
+  const removed = useRef(new Set<string>());
   async function addFiles(files: FileList | null) {
     if (!files) return;
-    for (const file of Array.from(files)) {
-      const key = crypto.randomUUID();
-      const base: Item = { key, name: file.name, mime: file.type, preview: URL.createObjectURL(file), progress: 0 };
+    // All of them are listed first: with one listed at a time, removing it let the post go without the rest.
+    const added = Array.from(files).map((file) => ({ file, item: { key: crypto.randomUUID(), name: file.name, mime: file.type, preview: URL.createObjectURL(file), progress: 0 } as Item }));
+    setItems((cur) => [...cur, ...added.map((a) => a.item)]);
+    for (const { file, item: { key } } of added) {
+      if (removed.current.has(key)) continue;
       const patch = (p: Partial<Item>) => setItems((cur) => cur.map((i) => (i.key === key ? { ...i, ...p } : i)));
-      setItems((cur) => [...cur, base]);
       try {
         let blob: Blob = file, name = file.name;
         if (file.type.startsWith("video/")) {
@@ -207,7 +245,7 @@ export default function Composer() {
                     <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(i.progress, 4)}%` }} />
                   </div>
                 ) : <p className="mt-1 truncate text-xs text-text-muted">{i.media ? `${i.name} · ${fmtMB(i.media.size)}` : i.name}</p>}
-                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => { revoke(i); setItems((c) => c.filter((x) => x.key !== i.key)); }}
+                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => { removed.current.add(i.key); revoke(i); setItems((c) => c.filter((x) => x.key !== i.key)); }}
                   className="absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-bg-elevated text-text-muted hover:text-text">
                   <X className="size-3" aria-hidden />
                 </button>

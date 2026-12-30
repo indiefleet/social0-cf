@@ -6,7 +6,7 @@ import { getSetting, setSetting } from "./lib/store";
 import { api } from "./routes/api";
 import { oauth } from "./routes/oauth";
 import { v1 } from "./routes/v1";
-import { sweepDeliveries } from "./scheduler/sweep";
+import { refreshExpiringLogins, sweepDeliveries } from "./scheduler/sweep";
 
 export { Delivery } from "./scheduler/delivery";
 
@@ -48,10 +48,11 @@ app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
 export default {
   fetch: app.fetch,
-  /** Cron trigger (wrangler.jsonc): re-arm any delivery whose alarm went missing. */
+  /** Cron trigger (wrangler.jsonc): re-arm any delivery whose alarm went missing, and renew logins before they expire. */
   async scheduled(_controller, env) {
     if (!env.ADMIN_PASSWORD || !env.ENCRYPTION_KEY) return;
     await ensureSchema(env.DB);
     await sweepDeliveries(env);
+    await refreshExpiringLogins(env);
   },
 } satisfies ExportedHandler<Env>;

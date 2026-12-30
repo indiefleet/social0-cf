@@ -42,6 +42,19 @@ export function r2Disabled(output) {
 }
 
 /**
+ * What to do when the deploy failed because wrangler had a question: its output is read by the
+ * setup script, so it can't ask. Null for any other failure.
+ * @param {string} output
+ */
+export function deployQuestion(output) {
+  if (/workers\.dev subdomain/i.test(output))
+    return "Your Cloudflare account has no workers.dev address yet. Open dash.cloudflare.com > Workers & Pages once (it creates one), then run `npm run setup` again.";
+  if (/more than one account/i.test(output))
+    return "Your login has more than one Cloudflare account. Pick one from the list above and run `CLOUDFLARE_ACCOUNT_ID=<id> npm run setup` (on Windows: set the variable first, then run setup).";
+  return null;
+}
+
+/**
  * Which secrets to write. ENCRYPTION_KEY is written only when the Worker has none: replacing it
  * makes every stored token and app key undecryptable. ADMIN_PASSWORD is written when one was
  * typed, or generated when there is none yet; an empty answer on a re-run keeps the current one.

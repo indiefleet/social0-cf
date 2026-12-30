@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline/promises";
-import { command, parseSecretNames, planSecrets, r2Disabled } from "./setup-lib.mjs";
+import { command, deployQuestion, parseSecretNames, planSecrets, r2Disabled } from "./setup-lib.mjs";
 
 /** Run npm/npx. `input` is written to stdin (secrets go in this way, never as arguments). */
 function run(bin, args, { input, capture = false } = {}) {
@@ -63,6 +63,8 @@ async function main() {
   if (dep.status !== 0) {
     if (r2Disabled(dep.stdout + dep.stderr))
       console.error("\nR2 isn't enabled on this account yet. Open dash.cloudflare.com > R2 > Purchase R2 (it's $0 on the free tier, Cloudflare asks for a card), then run `npm run setup` again.");
+    const hint = deployQuestion(dep.stdout + dep.stderr);
+    if (hint) console.error(`\n${hint}`);
     process.exit(1);
   }
   const url = (dep.stdout.match(/https:\/\/[^\s]+\.workers\.dev/) ?? [])[0];

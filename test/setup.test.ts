@@ -4,7 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { command, parseSecretNames, planSecrets } from "../scripts/setup-lib.mjs";
+import { command, deployQuestion, parseSecretNames, planSecrets } from "../scripts/setup-lib.mjs";
+
+it("names the next step when wrangler wanted to ask something", () => {
+  expect(deployQuestion("? Would you like to register a workers.dev subdomain now?")).toMatch(/run `npm run setup` again/);
+  expect(deployQuestion("More than one account available but unable to select one in non-interactive mode.")).toMatch(/CLOUDFLARE_ACCOUNT_ID/);
+  expect(deployQuestion("Uploaded social0\n  https://social0.me.workers.dev\nD1_ERROR")).toBeNull();
+});
 
 describe("planSecrets", () => {
   it("first setup: generates both secrets", () => {

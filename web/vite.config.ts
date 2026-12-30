@@ -9,6 +9,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: { outDir: "../dist", emptyOutDir: true },
   server: {
-    proxy: { "/api": api, "/v1": api, "/oauth": api, "/m": api },
+    // The Worker refuses writes from another origin than its own.
+    proxy: Object.fromEntries(["/api", "/v1", "/oauth", "/m"].map((path) => [path, { target: api, headers: { origin: api } }])),
   },
 });
