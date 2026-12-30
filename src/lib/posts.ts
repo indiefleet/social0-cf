@@ -1,7 +1,7 @@
 import type { Env } from "../env";
 import { getPlatform } from "../platforms";
 import type { CreatePost, PostDTO, PostStatus } from "../shared/api";
-import { abandonDelivery, cancelDelivery, scheduleDelivery } from "../scheduler/delivery";
+import { abandonDelivery, cancelDelivery, deliveryStub, scheduleDelivery } from "../scheduler/delivery";
 import { countFor, mediaProblem } from "../shared/limits";
 import { addEvent, D1_MAX_PARAMS, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, refreshPostStatuses, selectIn, type PostRow } from "./store";
 
@@ -49,11 +49,27 @@ async function alreadySaved(env: Env, saved: PostRow, input: CreatePost, base?: 
   const same =
     saved.text === input.text &&
     saved.media_ids === JSON.stringify(input.mediaIds) &&
+    saved.options === JSON.stringify(input.options ?? {}) &&
     (saved.status === "draft") === !!input.draft &&
-    (input.scheduledAt == null || saved.scheduled_at === input.scheduledAt) &&
+    // "Now" was saved with the time it was made.
+    saved.scheduled_at === (input.draft ? input.scheduledAt : Math.max(input.scheduledAt ?? 0, saved.created_at)) &&
     JSON.stringify(targets) === JSON.stringify([...new Set(input.accountIds)].sort());
   if (!same) throw new InputError("Your first try was saved, without the changes you made since. Find it under Posts and check it there before you post again.");
+  await armMissing(env, saved);
   return (await postDTOs(env, [saved], base))[0];
+}
+
+/** The request that saved the post may have stopped before setting its alarms. Without this it waited for the sweep, up to 25 minutes. */
+export async function armMissing(env: Env, post: { id: string; status: PostStatus }): Promise<void> {
+  if (post.status === "draft") return;
+  for (const d of await deliveriesFor(env, [post.id])) {
+    if (d.status !== "pending") continue;
+    try {
+      await deliveryStub(env, d.id).ensureArmed(d.id);
+    } catch (e) {
+      console.error(`Couldn't check delivery ${d.id}'s alarm: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 }
 
 /** `alsoSave` adds a statement to the transaction that saves the post. */

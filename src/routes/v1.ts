@@ -8,7 +8,7 @@ import { Hono, type Context } from "hono";
 import type { Env } from "../env";
 import { verifyApiKey } from "../lib/auth";
 import { checkUpload, putStream, signUploadKey, verifyUploadKey } from "../lib/media";
-import { createPost, deletePosts, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { armMissing, createPost, deletePosts, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
 import { deliveriesFor, getMediaRows, getPostRow, getSetting, listAccountRows, mediaDTO, postDTOs, selectIn, type PostRow } from "../lib/store";
 import { newId, sha256 } from "../lib/crypto";
 import { PLATFORM_ORDER, getPlatform } from "../platforms";
@@ -130,6 +130,7 @@ async function idempotent(
       return idempotent(c, run, respond);
     }
     if (postId && made && respond) {
+      await armMissing(c.env, made);
       const res = respond(made);
       return Response.json(await noteFailedJob(c, res.status, await res.json()), { status: res.status, headers: { "idempotent-replayed": "true" } });
     }

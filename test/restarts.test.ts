@@ -78,8 +78,28 @@ it("pressing the button again after an error doesn't post twice", async () => {
   expect(await press(cookie, { ...body, text: "launch day!" })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/first try was saved/) } });
   await drain(3);
   expect(live).toEqual(["launch day"]);
+  for (const change of [{ scheduledAt: Date.now() + DAY }, { options: { x: { a: 1 } } }]) expect((await press(cookie, { ...body, ...change })).status).toBe(400);
   // The next new post has its own id.
   expect((await press(cookie, { ...body, id: crypto.randomUUID() })).status).toBe(200);
+});
+
+it("a post saved without its alarm goes out on time once the button is pressed again", async () => {
+  const account = await connect("x", { accessToken: "t", refreshToken: "r", expiresAt: Date.now() + 9 * DAY });
+  const live: string[] = [];
+  vi.stubGlobal("fetch", xApi(live));
+  const cookie = (await sessionCookie(env)).split(";")[0];
+  const batch = env.DB.batch.bind(env.DB);
+  env.DB.batch = async (stmts: unknown[]) => {
+    env.DB.batch = batch;
+    await batch(stmts);
+    throw new Error("D1_ERROR: Network connection lost");
+  };
+  const at = Date.now() + 3_600_000;
+  expect((await press(cookie, { id: crypto.randomUUID(), text: "hi", accountIds: [account], scheduledAt: at })).status).toBe(200);
+  await drain(1);
+  if (!live.length) await drain(1);
+  expect(live).toEqual(["hi"]);
+  expect(Date.now()).toBe(at);
 });
 
 it("Threads: a restart while publishing never leads to a second container", async () => {

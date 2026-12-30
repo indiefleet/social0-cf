@@ -26,7 +26,8 @@ it.each([
   });
   const ctx = { env: {}, app: {}, account: { platformUserId: "u", username: "me", meta: {}, tokens: { accessToken: jwt } }, saveTokens: async () => {}, beforeCreate: async () => void log.push("mark") };
   const r = await p.publish(ctx as never, { text: "hi", media: media as never, options: {}, state: {} });
-  expect(r.kind).toBe("done");
+  // Facebook processes a video after accepting it, so that one is followed first.
+  expect(r.kind).toBe(create.source.includes("videos") ? "wait" : "done");
   expect(log.filter((l) => l === "mark")).toHaveLength(1);
   expect(log[log.indexOf("mark") + 1]).toBe("create");
 });

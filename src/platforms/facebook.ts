@@ -18,6 +18,26 @@ function outcomeUnknown(status: number, data: any): boolean {
   return status >= 500 || code === 1 || code === 2;
 }
 
+const VIDEO_POLL_MS = 10_000;
+const MAX_VIDEO_POLLS = 90;
+
+/**
+ * Facebook answers a video upload with its id at once and processes it afterwards: until `video_status`
+ * is "ready" it isn't on the Page, and with "error" it never will be.
+ */
+async function videoStep(token: string, st: { id: string; post: string; url: string; n?: number }): Promise<StepResult> {
+  const done = (warning?: string): StepResult => ({ kind: "done", platformPostId: st.post, url: st.url, ...(warning ? { warning } : {}) });
+  const n = (st.n ?? 0) + 1;
+  const r = await graph(`${BASE}/${encodeURIComponent(st.id)}?fields=status`, { token, bearer: true }).catch(() => null);
+  const status = r?.ok ? r.data?.status?.video_status : undefined;
+  if (status === "ready") return done();
+  if (status === "error") return { kind: "error", message: "Facebook could not process the video, so it was not published. Check the file format (MP4 or MOV works best) and try again.", retryable: false };
+  // Never an error: the video was accepted, and trying again could post it twice.
+  const refused = r && !r.ok && r.status < 500 && !mapMetaError(r.status, r.data).retryable;
+  if (refused || n >= MAX_VIDEO_POLLS) return done("Facebook accepted the video but did not confirm that it is live. Check your Page.");
+  return { kind: "wait", afterMs: VIDEO_POLL_MS, state: { phase: "status", ...st, n } };
+}
+
 /** `<pageId>_<postId>` the way Graph addresses a post. */
 export function facebookPostId(pageId: string, data: { post_id?: string; id?: string }): string | null {
   const raw = data.post_id ?? data.id;
@@ -72,6 +92,9 @@ export const facebook: Platform = {
     const video = input.media.find((m) => m.mime.startsWith("video/"));
     if (!message && input.media.length === 0) return { kind: "error", message: "Post content is empty", retryable: false };
 
+    const sent = input.state as { phase?: string; id: string; post: string; url: string; n?: number };
+    if (sent.phase === "status") return videoStep(token, sent);
+
     let creating = false;
     const beforeCreate = async () => {
       await ctx.beforeCreate?.();
@@ -108,15 +131,15 @@ export const facebook: Platform = {
       const postId = facebookPostId(pageId, res.data);
       if (!postId) return { kind: "error", message: unconfirmed("no post id in the response"), retryable: false };
 
-      const fallback = video && images.length === 0 ? `https://www.facebook.com/${pageId}/videos/${postId.split("_").pop()}/` : `https://www.facebook.com/${postId}`;
-      // Video ids are not post ids, so the permalink lookup only applies to feed/photo posts.
-      let url: string | null = fallback;
-      if (!(video && images.length === 0)) {
-        const p = await graph(`${BASE}/${encodeURIComponent(postId)}?fields=permalink_url`, { token, bearer: true }).catch(() => null);
-        const link = typeof p?.data?.permalink_url === "string" ? p.data.permalink_url : "";
-        if (/^https:\/\//i.test(link)) url = link;
-        else if (link.startsWith("/")) url = `https://www.facebook.com${link}`;
+      if (video && images.length === 0) {
+        const id = String(res.data.id ?? postId.split("_").pop());
+        return { kind: "wait", afterMs: VIDEO_POLL_MS, state: { phase: "status", id, post: postId, url: `https://www.facebook.com/${pageId}/videos/${id}/` } };
       }
+      let url: string | null = `https://www.facebook.com/${postId}`;
+      const p = await graph(`${BASE}/${encodeURIComponent(postId)}?fields=permalink_url`, { token, bearer: true }).catch(() => null);
+      const link = typeof p?.data?.permalink_url === "string" ? p.data.permalink_url : "";
+      if (/^https:\/\//i.test(link)) url = link;
+      else if (link.startsWith("/")) url = `https://www.facebook.com${link}`;
       return { kind: "done", platformPostId: postId, url };
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);

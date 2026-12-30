@@ -4,6 +4,7 @@ import { Hono } from "hono";
 vi.mock("../src/scheduler/delivery", () => ({
   scheduleDelivery: vi.fn(async () => {}),
   cancelDelivery: vi.fn(async () => {}),
+  deliveryStub: () => ({ ensureArmed: async () => false }),
 }));
 
 import { v1 } from "../src/routes/v1";

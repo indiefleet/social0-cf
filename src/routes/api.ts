@@ -167,7 +167,8 @@ api.get("/posts", async (c) => {
     status: c.req.query("status"),
     from: toInt(c.req.query("from")),
     to: toInt(c.req.query("to")),
-    limit: 200,
+    // "Show more posts" asks for more.
+    limit: Math.min(toInt(c.req.query("limit")) || 200, 5000),
   });
   return c.json(await postDTOs(c.env, rows, new URL(c.req.url).origin));
 });
