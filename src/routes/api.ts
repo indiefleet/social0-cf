@@ -248,6 +248,9 @@ api.delete("/keys/:id", async (c) => {
   return c.body(null, 204);
 });
 
+// Without this an unknown path falls through to the dashboard's HTML.
+api.all("*", () => err("Not found.", 404));
+
 api.onError((e) => {
   if (e instanceof InputError) return err(e.message);
   if (e instanceof SyntaxError) return err("Invalid JSON body.");

@@ -646,7 +646,8 @@ v1.get("/media/:id", async (c) => {
   return c.json({ id: dto.id, filename: dto.filename, content_type: dto.mime, size_bytes: dto.size, url: dto.url });
 });
 
-v1.notFound(() => apiError("not_available", "This endpoint isn't part of Social0 for Cloudflare. Analytics, inbox, webhooks and teams are hosted-only (social0.app).", 404));
+// A route, not notFound(): Hono only uses the root app's notFound, so these fell through to the dashboard.
+v1.all("*", () => apiError("not_available", "This endpoint isn't part of Social0 for Cloudflare. Analytics, inbox, webhooks and teams are hosted-only (social0.app).", 404));
 
 v1.onError((e) => {
   if (e instanceof InputError) return apiError("validation_error", e.message);
