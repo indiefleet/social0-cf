@@ -37,6 +37,11 @@ it("counts X posts as X does: links are 23, emoji and CJK characters 2", async (
   await expect(check("x", "あ".repeat(140))).resolves.toHaveLength(1);
   await expect(check("x", `${"a".repeat(256)} https://example.com/${"b".repeat(200)}`)).resolves.toHaveLength(1);
   await expect(check("x", `${"a".repeat(257)} https://example.com/`)).rejects.toThrow(/has 281/);
+  // X links a domain without https:// too, but not a file name or an email address.
+  await expect(check("x", `${"a".repeat(257)} example.com`)).rejects.toThrow(/has 281/);
+  await expect(check("x", `${"a".repeat(256)} example.com/${"b".repeat(200)}`)).resolves.toHaveLength(1);
+  await expect(check("x", `${"a".repeat(262)} me@example.com v1.2`)).resolves.toHaveLength(1);
+  await expect(check("x", `${"a".repeat(256)} https://example.com/a_(b)`)).resolves.toHaveLength(1);
   await expect(check("x", `${"a".repeat(278)}😀`)).resolves.toHaveLength(1);
   await expect(check("x", `${"a".repeat(279)}😀`)).rejects.toThrow(/has 281/);
   await expect(check("x", `“é”—${"a".repeat(276)}`)).resolves.toHaveLength(1);

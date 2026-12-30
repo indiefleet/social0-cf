@@ -13,13 +13,16 @@ const UTF16_COUNTED: readonly PlatformId[] = ["linkedin", "threads", "instagram"
 /** Code points X counts as one character; every other one counts as two. */
 const X_SINGLE: readonly [from: number, to: number][] = [[0, 0x10ff], [0x2000, 0x200d], [0x2010, 0x201f], [0x2032, 0x2037]];
 const X_LINK_LENGTH = 23;
+/** X also turns a domain without https:// into a link. These are the usual endings; X knows them all. */
+const X_LINK =
+  /(?<![a-z0-9@$#])https?:\/\/[!-~]+|(?<![a-z0-9@$#_./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|edu|gov|info|biz|io|ai|app|dev|co|me|tv|gg|fm|so|sh|to|ly|xyz|tech|online|site|store|shop|blog|cloud|design|studio|agency|news|live|page|link|club|world|today|life|uk|us|eu|de|fr|es|it|nl|ch|at|be|se|no|dk|fi|pl|pt|ie|in|jp|cn|kr|br|mx|ca|au|nz|za|ru|tr)(?![a-z0-9@_-])(?::\d+)?(?:\/[!-~]*)?/gi;
 
-/** X's weighted length: a link is 23 whatever its real length, an emoji 2, a Chinese, Japanese or Korean character 2. */
+/** X's weighted length: a link or domain is 23 whatever its real length, an emoji 2, a Chinese, Japanese or Korean character 2. */
 function countX(text: string): number {
   let n = 0;
-  const rest = text.normalize("NFC").replace(/(?<![a-z0-9@$#])https?:\/\/[!-~]+/gi, (link) => {
+  const rest = text.normalize("NFC").replace(X_LINK, (link) => {
     n += X_LINK_LENGTH;
-    return /[.,;:!?'")\]]*$/.exec(link)![0];
+    return (link.includes("(") ? /[.,;:!?'"\]]*$/ : /[.,;:!?'")\]]*$/).exec(link)![0];
   });
   for (const { segment } of new Intl.Segmenter().segment(rest)) {
     const points = [...segment].map((ch) => ch.codePointAt(0)!);
