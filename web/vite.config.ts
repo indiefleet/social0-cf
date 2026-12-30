@@ -9,7 +9,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: { outDir: "../dist", emptyOutDir: true },
   server: {
-    // The Worker refuses writes from another origin than its own.
-    proxy: Object.fromEntries(["/api", "/v1", "/oauth", "/m"].map((path) => [path, { target: api, headers: { origin: api } }])),
+    // As objects: for a plain string Vite rewrites the Host header but not Origin, and the Worker refuses writes when they differ.
+    proxy: Object.fromEntries(["/api", "/v1", "/oauth", "/m"].map((path) => [path, { target: api }])),
   },
 });
