@@ -396,6 +396,18 @@ describe("refreshPostStatus", () => {
 });
 
 describe("disconnectAccount", () => {
+  it("a failed post can be sent again, and edited, for the accounts that are left", async () => {
+    const [a1, a2] = [await account("x", "u1"), await account("bluesky", "u2")];
+    const post = await createPost(env, { text: "x", mediaIds: [], accountIds: [a1, a2], options: {}, scheduledAt: null });
+    env.DB.sqlite.exec("UPDATE deliveries SET status = 'failed'; UPDATE posts SET status = 'failed'");
+    await disconnectAccount(env, a1);
+    const at = Date.now() + 3600_000;
+    expect((await publishExisting(env, post.id, { at })).status).toBe("scheduled");
+    expect(deliveries(post.id).map((d) => [d.account_id, d.status]).sort()).toEqual([[a1, "failed"], [a2, "pending"]].sort());
+    expect((await updatePost(env, post.id, { text: "y" })).text).toBe("y");
+    await disconnectAccount(env, a2);
+    await expect(publishExisting(env, post.id)).rejects.toThrow(/disconnected/);
+  });
   it("fails the account's open deliveries, cancels their alarms and re-rolls the posts", async () => {
     const a1 = await account("x", "u1");
     const a2 = await account("bluesky", "u2");

@@ -49,6 +49,13 @@ describe("dashboard posts", () => {
     expect(edited.body.deliveries.map((d) => d.accountId)).toEqual([acct]);
   });
 
+  it("never cuts what was sent", async () => {
+    const acct = (await upsertAccounts(env, "facebook", Array.from({ length: 60 }, (_, i) => ({ platformUserId: `p${i}`, username: null, displayName: "Page", avatarUrl: null, tokens: { accessToken: "t" } })))).map((a) => a.id);
+    const post = (await call<PostDTO>("POST", "/posts", { text: "a".repeat(20_000), accountIds: acct, scheduledAt: Date.now() + 86_400_000 })).body;
+    expect(post.text).toHaveLength(20_000);
+    expect(post.deliveries).toHaveLength(60);
+  });
+
   it("rejects malformed bodies with 400, not 500", async () => {
     const acct = await bluesky();
     const post = (await call<PostDTO>("POST", "/posts", { text: "x", mediaIds: [], accountIds: [acct], draft: true })).body;

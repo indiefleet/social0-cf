@@ -9,6 +9,10 @@ export class InputError extends Error {}
 
 type AccountLite = { id: string; platform: string; status: string };
 
+async function connectedIds(env: Env, accountIds: string[]): Promise<Set<string>> {
+  return new Set((await selectIn<{ id: string }>(env, (q) => `SELECT id FROM accounts WHERE id IN (${q})`, [...new Set(accountIds)])).map((a) => a.id));
+}
+
 /** Checks text and media against each target platform before anything is saved. */
 export async function validatePost(env: Env, input: CreatePost): Promise<AccountLite[]> {
   if (!input.draft && !input.accountIds.length) throw new InputError("Pick at least one account.");
@@ -111,7 +115,7 @@ export async function updatePost(env: Env, id: string, patch: Partial<CreatePost
   const merged: CreatePost = {
     text: patch.text ?? post.text,
     mediaIds: patch.mediaIds ?? JSON.parse(post.media_ids),
-    accountIds: patch.accountIds ?? old.map((d) => d.account_id),
+    accountIds: patch.accountIds ?? [...(await connectedIds(env, old.map((d) => d.account_id)))],
     options: patch.options ?? JSON.parse(post.options),
     scheduledAt: patch.scheduledAt !== undefined ? patch.scheduledAt : post.scheduled_at,
     draft: patch.draft ?? post.status === "draft",
@@ -199,8 +203,12 @@ export async function publishExisting(env: Env, id: string, opts: { onlyFailed?:
   const dels = await deliveriesFor(env, [id]);
   // Running deliveries are mid-publish (uploading, processing or waiting to retry) and are left
   // alone: restarting one could send the post twice.
-  const targets = dels.filter((d) => (opts.onlyFailed ? d.status === "failed" : d.status === "pending" || d.status === "failed"));
+  const open = dels.filter((d) => (opts.onlyFailed ? d.status === "failed" : d.status === "pending" || d.status === "failed"));
+  // An account disconnected since can't get the post; it must not keep the others from getting it.
+  const connected = await connectedIds(env, open.map((d) => d.account_id));
+  const targets = open.filter((d) => connected.has(d.account_id));
   if (!targets.length) {
+    if (open.length) throw new InputError("The accounts this post is for are disconnected. Create a new post for the accounts you have now.");
     if (opts.onlyFailed) throw new InputError("Nothing failed.");
     throw new InputError(dels.some((d) => d.status === "running") ? "This post is already publishing." : "Nothing left to publish.");
   }

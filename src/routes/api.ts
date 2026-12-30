@@ -269,9 +269,9 @@ const options = (v: unknown): Record<string, unknown> => (v && typeof v === "obj
 
 function normalize(b: CreatePost): CreatePost {
   return {
-    text: String(b.text ?? "").slice(0, 10_000),
-    mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String).slice(0, 20) : [],
-    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String).slice(0, 50) : [],
+    text: String(b.text ?? ""),
+    mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String) : [],
+    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
     options: options(b.options),
     scheduledAt: scheduledAtOf(b.scheduledAt),
     draft: !!b.draft,
