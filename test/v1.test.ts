@@ -344,8 +344,12 @@ describe("/v1 platform_options", () => {
     expect((await draft(options)).body.metadata).toMatchObject({ tiktok: { title: "T", disableStitch: true }, instagram: { firstComment: "hi" }, facebook: { link: "https://x" } });
   });
 
+  it("takes labels and limits that are off", async () => {
+    expect((await draft({ tiktok: { brand_content: false }, x: { paidPartnership: false, reply_settings: "everyone" } })).status).toBe(201);
+  });
+
   it("refuses what would silently publish something else", async () => {
-    for (const o of [{ tiktok: { content: "other text" } }, { instagram: { media: ["m"] } }, { tiktok: { draft: true } }, { instagram: { story: true } }]) {
+    for (const o of [{ tiktok: { content: "other text" } }, { instagram: { media: ["m"] } }, { tiktok: { draft: true } }, { instagram: { story: true } }, { tiktok: { paid_partnership: true } }, { tiktok: { mark_ai_generated: true } }, { twitter_x: { madeWithAi: true } }, { x: { reply_settings: "following" } }]) {
       const r = await draft(o);
       expect(r.status, JSON.stringify(o)).toBe(400);
     }

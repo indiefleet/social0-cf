@@ -8,7 +8,7 @@ export function countChars(text: string): number {
 }
 
 /** Their publishers measure text in UTF-16 units: over the cap LinkedIn refuses it and the others would cut it. */
-const UTF16_COUNTED: readonly PlatformId[] = ["linkedin", "threads", "instagram", "tiktok"];
+const UTF16_COUNTED: readonly PlatformId[] = ["linkedin", "instagram", "tiktok"];
 
 /** Code points X counts as one character; every other one counts as two. */
 const X_SINGLE: readonly [from: number, to: number][] = [[0, 0x10ff], [0x2000, 0x200d], [0x2010, 0x201f], [0x2032, 0x2037]];
@@ -26,9 +26,21 @@ function countX(text: string): number {
   });
   for (const { segment } of new Intl.Segmenter().segment(rest)) {
     const points = [...segment].map((ch) => ch.codePointAt(0)!);
-    const emoji = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(segment) && (points.length > 1 || points[0] > 0x10ff);
+    const emoji = EMOJI.test(segment) && (points.length > 1 || points[0] > 0x10ff);
     if (emoji) n += 2;
     else for (const p of points) n += X_SINGLE.some(([from, to]) => p >= from && p <= to) ? 1 : 2;
+  }
+  return n;
+}
+
+const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u;
+
+/** Threads counts an emoji as its UTF-8 bytes (developers.facebook.com/docs/threads/posts). */
+function countThreads(text: string): number {
+  let n = 0;
+  for (const { segment } of new Intl.Segmenter().segment(text)) {
+    const emoji = EMOJI.test(segment) && (segment.length > 1 || segment > "\u10ff");
+    n += emoji ? new TextEncoder().encode(segment).length : segment.length;
   }
   return n;
 }
@@ -36,6 +48,7 @@ function countX(text: string): number {
 /** The length of `text` as this platform's publisher measures it. */
 export function countFor(platform: PlatformId, text: string): number {
   if (platform === "x") return countX(text);
+  if (platform === "threads") return countThreads(text);
   return UTF16_COUNTED.includes(platform) ? text.length : countChars(text);
 }
 

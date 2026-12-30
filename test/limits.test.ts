@@ -32,6 +32,12 @@ it("refuses text the publisher would cut or reject for its length", async () => 
   await expect(check("x", "a".repeat(278) + family)).resolves.toHaveLength(1);
 });
 
+it("counts an emoji on Threads as its UTF-8 bytes, as Threads does", async () => {
+  await expect(check("threads", `${"a".repeat(496)}😀`)).resolves.toHaveLength(1);
+  await expect(check("threads", `${"a".repeat(497)}😀`)).rejects.toThrow(/has 501/);
+  await expect(check("threads", "日".repeat(500))).resolves.toHaveLength(1);
+});
+
 it("counts X posts as X does: links are 23, emoji and CJK characters 2", async () => {
   await expect(check("x", "あ".repeat(141))).rejects.toThrow(/X allows 280 characters; this post has 282/);
   await expect(check("x", "あ".repeat(140))).resolves.toHaveLength(1);

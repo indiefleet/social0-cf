@@ -206,12 +206,14 @@ export const tiktok: Platform = {
           return { kind: "error", retryable: false, message: `TikTok does not allow privacy level ${privacy} for this account. Allowed: ${allowed.join(", ")}.` };
         }
         const { chunkSize, total } = planChunks(video.size);
-        const caption = truncate(input.text, 2200);
+        // A video has one text on TikTok, `title`: its caption. (`description` is for photo posts and was
+        // dropped, and the post's own text with it.) A title set on its own goes above the text.
+        const heading = typeof o.title === "string" ? o.title.trim() : "";
+        const caption = truncate(heading && !input.text.trim().startsWith(heading) ? `${heading}\n\n${input.text.trim()}` : input.text, 2200);
         const init = await tt("/post/publish/video/init/", token, {
           post_info: {
             privacy_level: privacy,
-            title: typeof o.title === "string" && o.title.trim() ? o.title.trim().slice(0, 150) : caption || undefined,
-            description: typeof o.title === "string" && o.title.trim() && caption ? caption : undefined,
+            title: caption || undefined,
             disable_comment: o.disableComment === true || undefined,
             disable_duet: o.disableDuet === true || undefined,
             disable_stitch: o.disableStitch === true || undefined,

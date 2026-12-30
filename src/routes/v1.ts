@@ -316,12 +316,25 @@ const OPTION_NAMES: Record<string, Record<string, [name: string, convert?: (v: u
   },
 };
 
+const X_LABELS = ["madeWithAi", "made_with_ai", "is_ai_generated", "ai_generated", "paidPartnership", "paid_partnership"];
+const TIKTOK_LABELS = [
+  ...["mark_ai_generated", "markAiGenerated", "is_ai_generated", "isAiGenerated"],
+  ...["brand_organic", "brandOrganic", "your_brand", "yourBrand", "brand_content", "brandContent", "paid_partnership", "paidPartnership"],
+  ...["brand_content_toggle", "brandContentToggle", "commercial_disclosure", "commercialDisclosure", "disclose_commercial_content"],
+];
+
 /** Options that decide what gets published and that this edition can't do: ignoring them would post something else. */
 function unsupportedOption(platform: string, o: Options): string | null {
   for (const k of ["content", "caption", "media", "media_ids", "mediaIds", "accounts"])
     if (o[k] !== undefined) return `platform_options.${platform}.${k} isn't supported here: a post goes out with the same text and media everywhere. Create one post per version instead.`;
   if (platform === "tiktok" && (o.draft === true || o.post_as_draft === true || o.postAsDraft === true))
     return "Sending a video to TikTok as a draft isn't supported here.";
+  // Labels and limits a reader relies on: an ad or AI label must not go missing without a word.
+  const labels = platform === "x" ? X_LABELS : platform === "tiktok" ? TIKTOK_LABELS : [];
+  const label = labels.find((k) => o[k] === true);
+  if (label) return `platform_options.${platform}.${label} isn't supported here, and the post would go out without that label. Post it from ${platform === "x" ? "X" : "TikTok"} instead.`;
+  const replies = o.reply_settings ?? o.replySettings ?? o.who_can_reply;
+  if (platform === "x" && replies !== undefined && replies !== "everyone") return "Limiting who can reply on X isn't supported here.";
   if (platform === "instagram" && (o.story === true || o.is_story === true || o.isStory === true)) return "Instagram stories aren't supported here.";
   return null;
 }
