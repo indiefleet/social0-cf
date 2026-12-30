@@ -29,7 +29,17 @@ it("refuses text the publisher would cut or reject for its length", async () => 
   await expect(check("linkedin", "a".repeat(2990) + family)).rejects.toThrow(/LinkedIn allows 3000/);
   await expect(check("tiktok", "a".repeat(2195) + family, [["video/mp4", MB]])).rejects.toThrow(/TikTok allows 2200/);
   await expect(check("threads", "a".repeat(500))).resolves.toHaveLength(1);
-  await expect(check("x", "a".repeat(279) + family)).resolves.toHaveLength(1);
+  await expect(check("x", "a".repeat(278) + family)).resolves.toHaveLength(1);
+});
+
+it("counts X posts as X does: links are 23, emoji and CJK characters 2", async () => {
+  await expect(check("x", "あ".repeat(141))).rejects.toThrow(/X allows 280 characters; this post has 282/);
+  await expect(check("x", "あ".repeat(140))).resolves.toHaveLength(1);
+  await expect(check("x", `${"a".repeat(256)} https://example.com/${"b".repeat(200)}`)).resolves.toHaveLength(1);
+  await expect(check("x", `${"a".repeat(257)} https://example.com/`)).rejects.toThrow(/has 281/);
+  await expect(check("x", `${"a".repeat(278)}😀`)).resolves.toHaveLength(1);
+  await expect(check("x", `${"a".repeat(279)}😀`)).rejects.toThrow(/has 281/);
+  await expect(check("x", `“é”—${"a".repeat(276)}`)).resolves.toHaveLength(1);
 });
 
 it("refuses media the publisher always rejects", async () => {

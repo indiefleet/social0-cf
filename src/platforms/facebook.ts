@@ -8,6 +8,16 @@ const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
 const unconfirmed = (why: string) =>
   `Facebook did not confirm the post (${why}). It may have been published: check your Page before retrying, so it isn't posted twice.`;
 
+/**
+ * Did the request that creates the post fail in a way that doesn't say whether it was created?
+ * Codes 1 and 2 are Meta's "unknown" and "temporary" errors, which also come with a 4xx status.
+ * Rate limits (4, 17, 32, 341, 613) are refusals: nothing was posted and a retry is safe.
+ */
+function outcomeUnknown(status: number, data: any): boolean {
+  const code = Number(data?.error?.code);
+  return status >= 500 || code === 1 || code === 2;
+}
+
 /** `<pageId>_<postId>` the way Graph addresses a post. */
 export function facebookPostId(pageId: string, data: { post_id?: string; id?: string }): string | null {
   const raw = data.post_id ?? data.id;
@@ -62,6 +72,11 @@ export const facebook: Platform = {
     const video = input.media.find((m) => m.mime.startsWith("video/"));
     if (!message && input.media.length === 0) return { kind: "error", message: "Post content is empty", retryable: false };
 
+    let creating = false;
+    const beforeCreate = async () => {
+      await ctx.beforeCreate?.();
+      creating = true;
+    };
     try {
       let res;
       if (images.length > 1) {
@@ -71,23 +86,24 @@ export const facebook: Platform = {
           if (!r.ok || !r.data.id) return failFrom(r.status, r.data, "Facebook rejected a photo. Nothing was posted.");
           attached.push({ media_fbid: r.data.id });
         }
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, attached_media: attached } });
       } else if (images.length === 1) {
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/photos`, { token, bearer: true, body: { url: images[0].url, caption: message } });
       } else if (video) {
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
       } else {
         // The runner passes this platform's own options (platform_options.facebook on /v1).
         const link = typeof input.options.link === "string" && /^https?:\/\//i.test(input.options.link.trim()) ? input.options.link.trim() : undefined;
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link } });
       }
       // This request creates the post and has no idempotency key: if Facebook errored on its side,
       // the post may exist, and the runner's automatic retry would publish it a second time.
-      if (res.status >= 500) return { kind: "error", message: unconfirmed(`HTTP ${res.status} ${mapMetaError(res.status, res.data).message}`), retryable: false };
+      creating = false;
+      if (outcomeUnknown(res.status, res.data)) return { kind: "error", message: unconfirmed(`HTTP ${res.status} ${mapMetaError(res.status, res.data).message}`), retryable: false };
       if (!res.ok) return failFrom(res.status, res.data);
       const postId = facebookPostId(pageId, res.data);
       if (!postId) return { kind: "error", message: unconfirmed("no post id in the response"), retryable: false };
@@ -103,8 +119,10 @@ export const facebook: Platform = {
       }
       return { kind: "done", platformPostId: postId, url };
     } catch (e) {
-      // A request may have reached Facebook: do not auto-retry and risk a duplicate post.
-      return { kind: "error", message: e instanceof Error ? e.message : String(e), retryable: false };
+      const why = e instanceof Error ? e.message : String(e);
+      // The create request may have reached Facebook: do not auto-retry and risk a duplicate post.
+      // Before it, only unpublished photos were sent, so starting over is safe.
+      return creating ? { kind: "error", message: unconfirmed(why), retryable: false } : { kind: "error", message: why, retryable: true };
     }
   },
   limits: { maxChars: 63206, maxImages: 10, allowsVideo: true, textOnly: true },

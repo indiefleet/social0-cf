@@ -74,7 +74,7 @@ Create an API key under **Settings > API keys**, then:
 export SOCIAL0_API_URL=https://social0.<you>.workers.dev
 export SOCIAL0_API_KEY=sk_live_...
 npx social0 accounts
-npx social0 posts schedule --content "Hello from my own Cloudflare" --platforms bluesky --at 2026-12-15T09:00:00Z
+npx social0 schedule --content "Hello from my own Cloudflare" --platform bluesky --time "tomorrow 9am"
 ```
 
 For Claude Desktop, Cursor and other MCP clients, use [`@social0/mcp`](https://www.npmjs.com/package/@social0/mcp) with the same two variables:

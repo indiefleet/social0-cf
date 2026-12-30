@@ -20,10 +20,13 @@ let checkedOrigin: string | null = null;
  * by URL. Checked once per isolate and origin rather than with a D1 read on every request.
  * Local dev only fills an empty setting, so `wrangler dev` never replaces the real URL.
  */
-async function rememberOrigin(env: Env, origin: string): Promise<void> {
+async function rememberOrigin(env: Env, url: URL): Promise<void> {
+  // Anyone can open the plain http address; the signed media links built from this must stay https.
+  if (url.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname)) url.protocol = "https:";
+  const origin = url.origin;
   if (checkedOrigin === origin) return;
   const stored = await getSetting(env, "instance_url");
-  if (stored !== origin && (!stored || !origin.startsWith("http://localhost"))) await setSetting(env, "instance_url", origin);
+  if (stored !== origin && (!stored || origin.startsWith("https:"))) await setSetting(env, "instance_url", origin);
   checkedOrigin = origin;
 }
 
@@ -31,7 +34,7 @@ app.use("*", async (c, next) => {
   if (!c.env.ADMIN_PASSWORD || !c.env.ENCRYPTION_KEY)
     return c.text("Setup isn't finished: set the ADMIN_PASSWORD and ENCRYPTION_KEY secrets (npm run setup, or the Cloudflare dashboard > Settings > Variables).", 500);
   await ensureSchema(c.env.DB);
-  await rememberOrigin(c.env, new URL(c.req.url).origin);
+  await rememberOrigin(c.env, new URL(c.req.url));
   await next();
   c.header("x-content-type-options", "nosniff");
   c.header("referrer-policy", "same-origin");

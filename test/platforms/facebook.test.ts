@@ -72,6 +72,29 @@ describe("facebook publish", () => {
     const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
     expect(r).toMatchObject({ kind: "error", retryable: true });
   });
+  it("a connection lost while creating the post says it may be live", async () => {
+    for (const media_ of [[], [media("image/png")], [media("video/mp4")]]) {
+      vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Network connection lost."))));
+      const r = await facebook.publish(ctx, { text: "x", media: media_, options: {}, state: {} });
+      expect(r).toMatchObject({ kind: "error", retryable: false });
+      expect((r as any).message).toContain("may have been published");
+    }
+  });
+  it("a connection lost while uploading an unpublished photo is retried", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Network connection lost."))));
+    const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: true });
+  });
+  it("Facebook's \"unknown error\" for the create request is never retried, whatever its HTTP status", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "Please retry", code: 2, is_transient: true } }), { status: 400 })));
+    const r = await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as any).message).toContain("may have been published");
+  });
+  it("a rate limit on the create request is still retried: nothing was posted", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "limit", code: 32 } }), { status: 400 })));
+    expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
+  });
   it("maps permission errors to reconnect", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "must be granted pages_manage_posts", code: 200 } }), { status: 403 })));
     expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", reconnect: true });

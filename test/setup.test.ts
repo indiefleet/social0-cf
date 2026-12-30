@@ -75,6 +75,19 @@ describe.skipIf(process.platform === "win32")("scripts/setup.mjs", () => {
     expect(r.stdout.includes("SAVED_PASSWORD")).toBe(r.stdout.includes("Generated admin password"));
   });
 
+  it("fails, and changes nothing, when there is no terminal to type the password in", () => {
+    const bin = mkdtempSync(join(tmpdir(), "s0-setup-"));
+    try {
+      for (const name of ["npm", "npx"]) writeFileSync(join(bin, name), `#!/bin/sh\necho RAN "$@"\n`, { mode: 0o755 });
+      const r = spawnSync(process.execPath, ["scripts/setup.mjs"], { input: "", encoding: "utf8", timeout: 20_000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/terminal/);
+      expect(r.stdout).not.toMatch(/deploy/);
+    } finally {
+      rmSync(bin, { recursive: true });
+    }
+  });
+
   it("blames R2 only when Cloudflare says R2 is off", () => {
     const table = "env.MEDIA (social0-media)   R2 Bucket";
     const other = setup(`case "$*" in *deploy*) echo "${table}"; echo "You need to register a workers.dev subdomain" >&2; exit 1;; esac`);

@@ -18,6 +18,13 @@ describe("instance_url", () => {
     expect(lookups(env)).toBeLessThanOrEqual(2);
   });
 
+  it("never makes media links plain http, whoever opens the page that way", async () => {
+    const env = fakeEnv();
+    await app.fetch(new Request("https://links.example.com/api/session"), env);
+    await app.fetch(new Request("http://links.example.com/api/session"), env);
+    expect(stored(env)).toBe("https://links.example.com");
+  });
+
   it("follows a new public hostname, but local dev doesn't replace a real one", async () => {
     const env = fakeEnv();
     await app.fetch(new Request("https://one.example.com/api/session"), env);

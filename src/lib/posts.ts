@@ -3,7 +3,7 @@ import { getPlatform } from "../platforms";
 import type { CreatePost, PostDTO, PostStatus } from "../shared/api";
 import { abandonDelivery, cancelDelivery, scheduleDelivery } from "../scheduler/delivery";
 import { countFor, mediaProblem } from "../shared/limits";
-import { addEvent, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, selectIn, type PostRow } from "./store";
+import { addEvent, D1_MAX_PARAMS, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, refreshPostStatuses, selectIn, type PostRow } from "./store";
 
 export class InputError extends Error {}
 
@@ -164,15 +164,32 @@ export async function updatePost(env: Env, id: string, patch: Partial<CreatePost
 }
 
 export async function deletePost(env: Env, id: string): Promise<boolean> {
-  const dels = await deliveriesFor(env, [id]);
-  const r = await env.DB.batch([
-    env.DB.prepare("DELETE FROM posts WHERE id = ?").bind(id),
-    env.DB.prepare("DELETE FROM deliveries WHERE post_id = ?").bind(id),
-    env.DB.prepare("DELETE FROM events WHERE post_id = ?").bind(id),
-  ]);
+  return (await deletePosts(env, [id])).length > 0;
+}
+
+/**
+ * Deletes posts in a few queries however many there are.
+ * `unpublishedOnly` keeps posts that are live on a network or going out right now. Returns the ids deleted.
+ */
+export async function deletePosts(env: Env, ids: string[], opts: { unpublishedOnly?: boolean } = {}): Promise<string[]> {
+  const dels = await deliveriesFor(env, ids);
+  const only = opts.unpublishedOnly ? " AND status IN ('draft', 'scheduled', 'failed')" : "";
+  const deleted: string[] = [];
+  for (let i = 0; i < ids.length; i += D1_MAX_PARAMS) {
+    const chunk = ids.slice(i, i + D1_MAX_PARAMS);
+    const q = chunk.map(() => "?").join(",");
+    const orphans = (table: string) =>
+      env.DB.prepare(`DELETE FROM ${table} WHERE post_id IN (${q}) AND NOT EXISTS (SELECT 1 FROM posts WHERE posts.id = ${table}.post_id)`).bind(...chunk);
+    const [gone] = await env.DB.batch<{ id: string }>([
+      env.DB.prepare(`DELETE FROM posts WHERE id IN (${q})${only} RETURNING id`).bind(...chunk),
+      orphans("deliveries"),
+      orphans("events"),
+    ]);
+    deleted.push(...gone.results.map((r) => r.id));
+  }
   // Rows first: an alarm that fires before its cancel lands finds nothing to publish and stops.
-  await cancelQuietly(env, dels.filter((d) => d.status === "pending" || d.status === "running").map((d) => d.id));
-  return (r[0].meta.changes ?? 0) > 0;
+  await cancelQuietly(env, dels.filter((d) => deleted.includes(d.post_id) && (d.status === "pending" || d.status === "running")).map((d) => d.id));
+  return deleted;
 }
 
 /** Publish a draft/scheduled post now, or re-run a post's failed deliveries. */
@@ -238,7 +255,7 @@ export async function disconnectAccount(env: Env, accountId: string): Promise<bo
   ]);
   const queued = open.results.filter((d) => d.post_status !== "draft");
   await cancelQuietly(env, queued.map((d) => d.id)); // dropped scheduled targets had alarms too
-  for (const postId of new Set(queued.map((d) => d.post_id))) await refreshPostStatus(env, postId);
+  await refreshPostStatuses(env, queued.map((d) => d.post_id));
   return (r[2].meta.changes ?? 0) > 0;
 }
 

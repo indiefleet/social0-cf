@@ -10,8 +10,29 @@ export function countChars(text: string): number {
 /** Their publishers measure text in UTF-16 units: over the cap LinkedIn refuses it and the others would cut it. */
 const UTF16_COUNTED: readonly PlatformId[] = ["linkedin", "threads", "instagram", "tiktok"];
 
+/** Code points X counts as one character; every other one counts as two. */
+const X_SINGLE: readonly [from: number, to: number][] = [[0, 0x10ff], [0x2000, 0x200d], [0x2010, 0x201f], [0x2032, 0x2037]];
+const X_LINK_LENGTH = 23;
+
+/** X's weighted length: a link is 23 whatever its real length, an emoji 2, a Chinese, Japanese or Korean character 2. */
+function countX(text: string): number {
+  let n = 0;
+  const rest = text.normalize("NFC").replace(/https?:\/\/[!-~]+/gi, (link) => {
+    n += X_LINK_LENGTH;
+    return /[.,;:!?'")\]]*$/.exec(link)![0];
+  });
+  for (const { segment } of new Intl.Segmenter().segment(rest)) {
+    const points = [...segment].map((ch) => ch.codePointAt(0)!);
+    const emoji = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(segment) && (points.length > 1 || points[0] > 0x10ff);
+    if (emoji) n += 2;
+    else for (const p of points) n += X_SINGLE.some(([from, to]) => p >= from && p <= to) ? 1 : 2;
+  }
+  return n;
+}
+
 /** The length of `text` as this platform's publisher measures it. */
 export function countFor(platform: PlatformId, text: string): number {
+  if (platform === "x") return countX(text);
   return UTF16_COUNTED.includes(platform) ? text.length : countChars(text);
 }
 

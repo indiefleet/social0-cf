@@ -39,8 +39,17 @@ async function main() {
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   step(2, "Choose your admin password (at least 12 characters). Leave empty to keep your current one, or to generate one on a first setup.");
-  const typedPassword = (await rl.question("Admin password: ")).trim();
+  // Without a terminal the input just ends, and the script used to stop here without a word, as if it had worked.
+  const answer = await new Promise((resolve) => {
+    rl.once("close", () => resolve(null));
+    rl.question("Admin password: ").then(resolve, () => resolve(null));
+  });
+  if (answer === null) {
+    console.error("\nNothing was typed and there is no terminal to ask on. Run `npm run setup` in a terminal. Nothing was deployed.");
+    process.exit(1);
+  }
   rl.close();
+  const typedPassword = answer.trim();
   if (typedPassword && typedPassword.length < 12) {
     console.error("That's too short. Run `npm run setup` again.");
     process.exit(1);

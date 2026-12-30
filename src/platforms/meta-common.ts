@@ -118,12 +118,13 @@ export const PUBLISH_RECHECK_MS = 30_000;
 /** `pub` counts publish requests already sent for the main container `id`. */
 type ContainerState = { phase?: "children" | "main"; ids?: string[]; id?: string; n?: number; pub?: number };
 
-export type ContainerStatus = "ready" | "pending" | { error: string };
+export type ContainerStatus = "ready" | "pending" | { error: string; reconnect?: boolean };
 
 export function readStatus(label: string, field: "status" | "status_code", g: Graph): ContainerStatus {
   if (!g.ok) {
     const f = mapMetaError(g.status, g.data);
-    return f.reconnect || g.status === 404 ? { error: f.message } : "pending";
+    if (f.reconnect) return { error: f.message, reconnect: true };
+    return g.status === 404 ? { error: f.message } : "pending";
   }
   const s = g.data?.[field];
   if (s === "FINISHED" || s === "PUBLISHED") return "ready";
@@ -196,7 +197,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       let pending = false;
       for (const id of ids) {
         const s = readStatus(api.label, api.statusField, await status(id));
-        if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
+        if (typeof s === "object") return { kind: "error", message: s.error, retryable: false, reconnect: s.reconnect };
         if (s === "pending") pending = true;
       }
       return pending ? waitOrTimeout(st) : await startMain(ids);
@@ -211,7 +212,11 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       return { kind: "done", platformPostId: id, url };
     }
     const s = readStatus(api.label, api.statusField, g);
-    if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
+    if (typeof s === "object") {
+      // After an unconfirmed publish the post may be live: say so, or a retry posts it twice.
+      const message = pub ? (unconfirmed(id, MAX_PUBLISH_ATTEMPTS, s.error) as { message: string }).message : s.error;
+      return { kind: "error", message, retryable: false, reconnect: s.reconnect };
+    }
     if (s === "pending") return recheck();
 
     publishing = { id, pub: pub + 1 };

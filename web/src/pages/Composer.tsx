@@ -34,6 +34,8 @@ export default function Composer() {
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [items, setItems] = useState<Item[]>([]);
   const [privacy, setPrivacy] = useState("SELF_ONLY");
+  /** Options set through the API (first comment, link, ...): not shown here, but an edit must not drop them. */
+  const [options, setOptions] = useState<Record<string, unknown>>({});
   const [mode, setMode] = useState<"now" | "schedule">("schedule");
   const [when, setWhen] = useState(() => toLocalInput(Date.now() + 3600_000 - (Date.now() % 60_000), tz));
   const [loading, setLoading] = useState(!!editId);
@@ -50,8 +52,9 @@ export default function Composer() {
         // Deliveries can point at an account disconnected since; it can't be shown or unpicked, so drop it.
         setPicked(new Set(p.deliveries.map((d) => d.accountId).filter((id) => boot.accounts.some((a) => a.id === id))));
         setItems(p.media.map((m) => ({ key: m.id, name: m.filename, mime: m.mime, preview: m.url, progress: 100, media: m })));
-        const tt = (p.options.tiktok as { privacy?: string } | undefined)?.privacy;
-        if (tt) setPrivacy(tt);
+        setOptions(p.options);
+        const tt = p.options.tiktok as { privacy?: string; privacyLevel?: string } | undefined;
+        if (tt?.privacyLevel || tt?.privacy) setPrivacy((tt.privacyLevel ?? tt.privacy)!);
         if (p.scheduledAt) setWhen(toLocalInput(p.scheduledAt, tz));
       })
       .catch((e) => setLoadErr(e.message))
@@ -125,7 +128,9 @@ export default function Composer() {
     }
     const body: CreatePost = {
       text, mediaIds: media.map((i) => i.media!.id), accountIds: [...picked],
-      options: selPlatforms.some((p) => p.id === "tiktok") ? { tiktok: { privacy } } : {},
+      options: selPlatforms.some((p) => p.id === "tiktok")
+        ? { ...options, tiktok: { ...(options.tiktok as object | undefined), privacyLevel: undefined, privacy } }
+        : options,
       scheduledAt, draft: kind === "draft",
     };
     setBusy(true);
