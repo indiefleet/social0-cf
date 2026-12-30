@@ -43,8 +43,9 @@ export function instagramPlan(text: string, media: MediaRef[], o: IgOptions = {}
         caption,
         collaborators,
         cover_url: typeof o.coverImageUrl === "string" && /^https:\/\//i.test(o.coverImageUrl) ? o.coverImageUrl : undefined,
-        // Trial reel: shown to non-followers first.
-        share_to_feed: o.isTrialReel === true ? false : undefined,
+        // Trial reel: shown only to non-followers until you share it with everyone in the Instagram app.
+        // (`share_to_feed: false` is a normal reel that followers see.)
+        trial_params: o.isTrialReel === true ? { graduation_strategy: "MANUAL" } : undefined,
       }),
     };
   }

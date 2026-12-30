@@ -22,7 +22,8 @@ describe("instagramPlan", () => {
   });
   it("posts a single video as a Reel with cover and trial flag", () => {
     const body = instagramPlan("hi", [media("video/mp4")], { coverImageUrl: "https://c", isTrialReel: true }).main([]) as any;
-    expect(body).toMatchObject({ media_type: "REELS", video_url: "https://x/1", cover_url: "https://c", share_to_feed: false });
+    expect(body).toMatchObject({ media_type: "REELS", video_url: "https://x/1", cover_url: "https://c", trial_params: { graduation_strategy: "MANUAL" } });
+    expect(body.share_to_feed).toBeUndefined();
   });
   it("builds carousels capped at 10 items", () => {
     const plan = instagramPlan("hi", Array.from({ length: 12 }, (_, i) => media(i === 0 ? "video/mp4" : "image/png", i)));
@@ -69,7 +70,7 @@ describe("instagram publish", () => {
       { text: "cap", media: [media("video/mp4")], options: { collaborators: ["@friend"], isTrialReel: true, coverImageUrl: "https://c/1.jpg" }, state: {} },
     );
     const body = JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
-    expect(body).toMatchObject({ collaborators: ["friend"], share_to_feed: false, cover_url: "https://c/1.jpg" });
+    expect(body).toMatchObject({ collaborators: ["friend"], trial_params: { graduation_strategy: "MANUAL" }, cover_url: "https://c/1.jpg" });
   });
   it("ignores malformed options instead of failing the post", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ id: "c9" }))));

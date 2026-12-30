@@ -20,8 +20,14 @@ beforeEach(() =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe("helpers", () => {
+  it("sends hashtags as hashtags, which an escaped # is not", () => {
+    expect(escapeCommentary("#Launch day (#build_in) #日本語, done #a#b")).toBe(
+      "{hashtag|\\#|Launch} day \\({hashtag|\\#|build\\_in}\\) {hashtag|\\#|日本語}, done {hashtag|\\#|a}\\#b",
+    );
+    expect(escapeCommentary("we're #1, C# and https://ex.com/#top # x")).toBe("we're \\#1, C\\# and https://ex.com/\\#top \\# x");
+  });
   it("escapes little-text markup characters", () => {
-    expect(escapeCommentary("a (b) #c [d] _e_ *f* ~g @h | {i} <j>")).toBe("a \\(b\\) \\#c \\[d\\] \\_e\\_ \\*f\\* \\~g \\@h \\| \\{i\\} \\<j\\>");
+    expect(escapeCommentary("a (b) c# [d] _e_ *f* ~g @h | {i} <j>")).toBe("a \\(b\\) c\\# \\[d\\] \\_e\\_ \\*f\\* \\~g \\@h \\| \\{i\\} \\<j\\>");
     expect(escapeCommentary("plain text.")).toBe("plain text.");
   });
   it("maps errors", () => {
@@ -48,7 +54,7 @@ describe("publish", () => {
     const r = await linkedin.publish(ctx(), { text: "hello #x", media: [], options: {}, state: {} });
     expect(r).toEqual({ kind: "done", platformPostId: "urn:li:share:1", url: "https://www.linkedin.com/feed/update/urn:li:share:1" });
     expect(body.author).toBe("urn:li:person:abc");
-    expect(body.commentary).toBe("hello \\#x");
+    expect(body.commentary).toBe("hello {hashtag|\\#|x}");
     expect(headers["linkedin-version"]).toBeTruthy();
   });
 
