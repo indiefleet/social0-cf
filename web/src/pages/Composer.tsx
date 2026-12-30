@@ -117,6 +117,7 @@ export default function Composer() {
     setFormErr(null);
     if (!text.trim() && media.length === 0) return setFormErr("Write something or add media first.");
     if (uploading) return setFormErr("Wait for uploads to finish.");
+    if (items.some((i) => i.error)) return setFormErr("A file couldn't be added. Remove it, or add it again, before you post.");
     if (kind === "publish") {
       if (!picked.size) return setFormErr("Pick at least one account.");
       if (over.length) return setFormErr(`Too long for ${over.map((p) => p.name).join(", ")}.`);
