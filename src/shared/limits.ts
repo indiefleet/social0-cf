@@ -17,7 +17,7 @@ const X_LINK_LENGTH = 23;
 /** X's weighted length: a link is 23 whatever its real length, an emoji 2, a Chinese, Japanese or Korean character 2. */
 function countX(text: string): number {
   let n = 0;
-  const rest = text.normalize("NFC").replace(/https?:\/\/[!-~]+/gi, (link) => {
+  const rest = text.normalize("NFC").replace(/(?<![a-z0-9@$#])https?:\/\/[!-~]+/gi, (link) => {
     n += X_LINK_LENGTH;
     return /[.,;:!?'")\]]*$/.exec(link)![0];
   });
