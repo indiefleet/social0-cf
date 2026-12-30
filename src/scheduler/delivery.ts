@@ -194,14 +194,20 @@ export async function refreshAccountTokens(env: Env, accountId: string, spare: S
     await spare.clear();
     return { ok: false, message: "This account was disconnected.", retryable: false, reconnect: false };
   }
-  const inD1 = account.tokens.accessToken;
+  let inD1 = account.tokens.accessToken;
   const sealed = await spare.load();
   if (sealed) {
     const kept = await decryptJson<{ replaces: string; tokens: Tokens }>(env.ENCRYPTION_KEY, sealed).catch(() => null);
     // Only while D1 still has the tokens they replace: reconnecting the account makes them old.
     if (kept?.replaces === inD1) {
       account.tokens = kept.tokens;
-      await saveAccountTokens(env, account.id, kept.tokens).then(spare.clear, () => {});
+      try {
+        await saveAccountTokens(env, account.id, kept.tokens);
+        inD1 = kept.tokens.accessToken;
+        await spare.clear();
+      } catch {
+        // D1 is still not writable: the copy stays.
+      }
     } else await spare.clear();
   }
   const platform = getPlatform(account.platform);
@@ -295,7 +301,7 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow, journal: StepJou
     platform = getPlatform(d.platform);
     if (!platform) throw new PlatformError(`Unknown platform ${d.platform}`);
     account = await getAccount(env, d.account_id);
-    if (!account) throw new PlatformError("This account was disconnected.");
+    if (!account) throw new PlatformError(`This account was disconnected.${d.status === "running" && !sentNote(d.state) ? SENT_NOTE : ""}`);
     app = (await getAppCreds(env, d.platform)) ?? {};
 
     if (platform.refresh && refreshDue(platform, account.tokens)) {
@@ -382,7 +388,7 @@ async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOu
 
 /** Its saved state shows the platform already has the post: a video being processed, or a post awaiting confirmation. */
 const SENT_STATES = ['"phase":"status"', '"pub":', '"rkey":'];
-const SENT_NOTE = " It may have been published: check your profile before retrying, so it isn't posted twice.";
+export const SENT_NOTE = " It may have been published: check your profile before retrying, so it isn't posted twice.";
 const sentNote = (state: string) => (SENT_STATES.some((s) => state.includes(s)) ? SENT_NOTE : "");
 
 /** Give up on a delivery that couldn't run at all, so its post doesn't wait forever. */

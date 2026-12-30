@@ -1,5 +1,6 @@
 import type { Env } from "../env";
 import { getPlatform, PLATFORM_ORDER } from "../platforms";
+import { refreshPostStatuses } from "../lib/store";
 import { deliveryStub } from "./delivery";
 
 /** Accounts refreshed per run; a run every 15 minutes gets through any number of them. */
@@ -59,6 +60,16 @@ export async function sweepDeliveries(env: Env, now = Date.now()): Promise<numbe
   )
     .bind(now - PENDING_GRACE_MS, now - RUNNING_STALE_MS, SWEEP_BATCH)
     .all<{ id: string }>();
+  // Posts whose deliveries are all finished but still read as scheduled: the request that finished them
+  // (disconnecting an account, say) stopped before it updated the post. They would never show as failed.
+  const stuck = await env.DB.prepare(
+    `SELECT id FROM posts WHERE status IN ('scheduled', 'publishing') AND updated_at < ?
+       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE post_id = posts.id AND status IN ('pending', 'running')) LIMIT ?`,
+  )
+    .bind(now - PENDING_GRACE_MS, SWEEP_BATCH)
+    .all<{ id: string }>();
+  await refreshPostStatuses(env, stuck.results.map((p) => p.id));
+
   let armed = 0;
   for (const { id } of results) {
     try {

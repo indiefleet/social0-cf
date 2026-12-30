@@ -5,6 +5,7 @@ vi.mock("../src/scheduler/delivery", () => ({
   scheduleDelivery: vi.fn(async () => {}),
   cancelDelivery: vi.fn(async () => {}),
   deliveryStub: () => ({ ensureArmed: async () => false }),
+  SENT_NOTE: " (sent)",
 }));
 
 import { api, headerFilename } from "../src/routes/api";

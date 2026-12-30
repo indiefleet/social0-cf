@@ -1,7 +1,7 @@
 import type { Env } from "../env";
 import { getPlatform } from "../platforms";
 import type { CreatePost, PostDTO, PostStatus } from "../shared/api";
-import { abandonDelivery, cancelDelivery, deliveryStub, scheduleDelivery } from "../scheduler/delivery";
+import { abandonDelivery, SENT_NOTE, cancelDelivery, deliveryStub, scheduleDelivery } from "../scheduler/delivery";
 import { countFor, mediaProblem } from "../shared/limits";
 import { addEvent, D1_MAX_PARAMS, deliveriesFor, getMediaRows, getPostRow, postDTOs, refreshPostStatus, refreshPostStatuses, selectIn, type PostRow } from "./store";
 
@@ -311,8 +311,10 @@ export async function disconnectAccount(env: Env, accountId: string): Promise<bo
              AND EXISTS (SELECT 1 FROM deliveries o WHERE o.post_id = deliveries.post_id AND o.account_id != deliveries.account_id)))`,
     ).bind(accountId),
     env.DB.prepare(
-      "UPDATE deliveries SET status = 'failed', error = 'Account disconnected', state = '{}', updated_at = ? WHERE account_id = ? AND status IN ('pending', 'running')",
-    ).bind(Date.now(), accountId),
+      // One that had started may be live already, for example a video being processed.
+      `UPDATE deliveries SET status = 'failed', error = 'Account disconnected' || CASE status WHEN 'running' THEN ? ELSE '' END, state = '{}', updated_at = ?
+       WHERE account_id = ? AND status IN ('pending', 'running')`,
+    ).bind(`.${SENT_NOTE}`, Date.now(), accountId),
     env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
   ]);
   const queued = open.results.filter((d) => d.post_status !== "draft");

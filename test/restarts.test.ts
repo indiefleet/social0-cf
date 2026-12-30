@@ -14,7 +14,7 @@ vi.mock("cloudflare:workers", () => ({
 const { default: worker, Delivery } = (await import("../src/index")) as any;
 const { upsertAccounts, setAppCreds, getAccount } = await import("../src/lib/store");
 const { sessionCookie } = await import("../src/lib/auth");
-const { createPost, publishExisting } = await import("../src/lib/posts");
+const { createPost, disconnectAccount, publishExisting } = await import("../src/lib/posts");
 
 const DAY = 86_400_000;
 let env: any;
@@ -187,4 +187,56 @@ it("an alarm already on its way doesn't publish a post that was just moved to la
   expect(live).toEqual([]);
   await drain(2);
   expect(live).toEqual(["x"]);
+});
+
+it("disconnecting while a video is processed says it may be live", async () => {
+  env.DB.sqlite.exec("INSERT INTO media VALUES ('v','k','v.mp4','video/mp4',10,0)");
+  const account = await connect("facebook", { accessToken: "t", expiresAt: null });
+  vi.stubGlobal("fetch", async (u: string) => Response.json(u.includes("/videos") ? { id: "9" } : { status: { video_status: "processing" } }));
+  await createPost(env, { text: "launch", mediaIds: ["v"], accountIds: [account], scheduledAt: null });
+  await createPost(env, { text: "later", mediaIds: [], accountIds: [account], scheduledAt: Date.now() + DAY });
+  await env.DELIVERY.objects.get((env.DB.rows("SELECT id FROM deliveries WHERE run_at <= ?", Date.now())[0] as { id: string }).id).alarm();
+  await disconnectAccount(env, account);
+  const errors = deliveries().map((d) => d.error).sort();
+  expect(errors[0]).toBe("Account disconnected");
+  expect(errors[1]).toMatch(/^Account disconnected\. It may have been published/);
+});
+
+it("a post left behind by a disconnect that failed half way shows as failed, not as scheduled forever", async () => {
+  const account = await connect("x", { accessToken: "t", refreshToken: "r", expiresAt: Date.now() + 90 * DAY });
+  const p = await createPost(env, { text: "monday", mediaIds: [], accountIds: [account], scheduledAt: Date.now() + DAY });
+  let gone = false;
+  env.DB.beforeExec = (sql: string) => {
+    if (/^DELETE FROM accounts/.test(sql)) gone = true;
+    else if (gone && !/^(COMMIT|BEGIN)/.test(sql)) {
+      env.DB.beforeExec = null;
+      throw new Error("D1_ERROR: Network connection lost");
+    }
+  };
+  await disconnectAccount(env, account).catch(() => {});
+  const status = () => (env.DB.rows("SELECT status FROM posts WHERE id = ?", p.id)[0] as { status: string }).status;
+  expect(status()).toBe("scheduled");
+  vi.setSystemTime(Date.now() + 3_600_000);
+  await worker.scheduled({}, env);
+  expect(status()).toBe("failed");
+});
+
+it("X: a login survives failed token saves on two days", async () => {
+  const account = await connect("x", { accessToken: "a", refreshToken: "r0", expiresAt: Date.now() });
+  let valid = "r0";
+  let n = 0;
+  const live: string[] = [];
+  vi.stubGlobal("fetch", async (u: string, init: RequestInit) => {
+    if (!u.includes("oauth2")) return xApi(live)(u, init);
+    if (new URLSearchParams(init.body as string).get("refresh_token") !== valid) return Response.json({ error: "invalid_grant" }, { status: 400 });
+    valid = `r${++n}`;
+    return Response.json({ access_token: `a${n}`, refresh_token: valid, expires_in: 7200 });
+  });
+  let saves = 0;
+  env.DB.beforeExec = (sql: string) => {
+    if (/^UPDATE accounts SET tokens_enc/.test(sql) && [1, 3].includes(++saves)) throw new Error("D1_ERROR: outage");
+  };
+  for (let day = 0; day < 3; day++) await createPost(env, { text: `day ${day}`, mediaIds: [], accountIds: [account], scheduledAt: Date.now() + day * DAY + 1 });
+  await drain(8);
+  expect(live).toEqual(["day 0", "day 1", "day 2"]);
 });
