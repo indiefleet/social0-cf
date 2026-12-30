@@ -25,6 +25,7 @@ const revoke = (i: Item) => { if (i.preview.startsWith("blob:")) URL.revokeObjec
 
 /** What was being written when the session ended, so signing in again brings it back. */
 type Unsaved = {
+  newId: string;
   text: string; picked: string[]; items: Item[]; privacy: string; options: Record<string, unknown>;
   mode: "now" | "schedule"; when: string; opened: { updatedAt: number; when?: string; scheduledAt?: number } | null;
 };
@@ -63,12 +64,15 @@ function Composer({ editId }: { editId: string | null }) {
   const [formErr, setFormErr] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  /** The new post's id: pressing the button again after a lost answer must not post twice. */
+  const newId = useRef(crypto.randomUUID() as string);
   const restored = useRef(false);
   useEffect(() => {
     if (restored.current) return;
     const u = takeUnsaved(editId);
     if (u) {
       restored.current = true;
+      newId.current = u.newId;
       setText(u.text); setPicked(new Set(u.picked)); setItems(u.items); setPrivacy(u.privacy); setOptions(u.options);
       setMode(u.mode); setWhen(u.when); setOpened(u.opened); setLoading(false);
       return;
@@ -96,7 +100,7 @@ function Composer({ editId }: { editId: string | null }) {
   const unsaved = useRef<Unsaved | null>(null);
   unsaved.current = loading
     ? null
-    : { text, picked: [...picked], items: items.filter((i) => i.media).map((i) => ({ ...i, preview: i.media!.url })), privacy, options, mode, when, opened };
+    : { newId: newId.current, text, picked: [...picked], items: items.filter((i) => i.media).map((i) => ({ ...i, preview: i.media!.url })), privacy, options, mode, when, opened };
   useEffect(() => {
     const keep = () => { if (unsaved.current) sessionStorage.setItem(unsavedKey(editId), JSON.stringify(unsaved.current)); };
     window.addEventListener("s0:unauthed", keep);
@@ -178,7 +182,7 @@ function Composer({ editId }: { editId: string | null }) {
     };
     setBusy(true);
     try {
-      await (editId ? api("PATCH", `/api/posts/${editId}`, { ...body, updatedAt: opened?.updatedAt }) : api("POST", "/api/posts", body));
+      await (editId ? api("PATCH", `/api/posts/${editId}`, { ...body, updatedAt: opened?.updatedAt }) : api("POST", "/api/posts", { ...body, id: newId.current }));
       await reload();
       toast(kind === "draft" ? "Draft saved." : mode === "now" ? "Publishing now." : "Post scheduled.");
       // A post sent now is "publishing" for a while; it shows on the default tab, not under Published.

@@ -43,10 +43,27 @@ export async function validatePost(env: Env, input: CreatePost): Promise<Account
   return accounts;
 }
 
+/** The post an earlier, unanswered request already saved, unless it was changed before being sent again. */
+async function alreadySaved(env: Env, saved: PostRow, input: CreatePost, base?: string): Promise<PostDTO> {
+  const targets = (await deliveriesFor(env, [saved.id])).map((d) => d.account_id).sort();
+  const same =
+    saved.text === input.text &&
+    saved.media_ids === JSON.stringify(input.mediaIds) &&
+    (saved.status === "draft") === !!input.draft &&
+    (input.scheduledAt == null || saved.scheduled_at === input.scheduledAt) &&
+    JSON.stringify(targets) === JSON.stringify([...new Set(input.accountIds)].sort());
+  if (!same) throw new InputError("Your first try was saved, without the changes you made since. Find it under Posts and check it there before you post again.");
+  return (await postDTOs(env, [saved], base))[0];
+}
+
 /** `alsoSave` adds a statement to the transaction that saves the post. */
 export async function createPost(env: Env, input: CreatePost, base?: string, alsoSave?: (postId: string) => D1PreparedStatement): Promise<PostDTO> {
+  if (input.id) {
+    const saved = await getPostRow(env, input.id);
+    if (saved) return alreadySaved(env, saved, input, base);
+  }
   const accounts = await validatePost(env, input);
-  const id = crypto.randomUUID();
+  const id = input.id ?? crypto.randomUUID();
   const t = Date.now();
   const status = input.draft ? "draft" : input.scheduledAt && input.scheduledAt > t ? "scheduled" : "publishing";
   const runAt = input.scheduledAt && input.scheduledAt > t ? input.scheduledAt : t;
@@ -74,7 +91,14 @@ export async function createPost(env: Env, input: CreatePost, base?: string, als
   // make the client send it again.
   stmts.push(env.DB.prepare("INSERT INTO events (post_id, type, created_at) VALUES (?, ?, ?)").bind(id, status, t));
   if (alsoSave) stmts.push(alsoSave(id));
-  await env.DB.batch(stmts);
+  try {
+    await env.DB.batch(stmts);
+  } catch (e) {
+    // Two presses at once: the other one saved it.
+    const saved = input.id ? await getPostRow(env, id) : null;
+    if (saved) return alreadySaved(env, saved, input, base);
+    throw e;
+  }
   if (!input.draft) await armDeliveries(env, deliveryIds, runAt);
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
 }

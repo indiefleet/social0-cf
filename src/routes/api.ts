@@ -267,8 +267,11 @@ function scheduledAtOf(v: unknown): number | null {
 
 const options = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 function normalize(b: CreatePost): CreatePost {
   return {
+    ...(typeof b.id === "string" && UUID.test(b.id) ? { id: b.id } : {}),
     text: String(b.text ?? ""),
     mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String) : [],
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],

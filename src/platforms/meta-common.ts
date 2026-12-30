@@ -242,7 +242,9 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
     const why = e instanceof Error ? e.message : String(e);
     // The publish request may have reached Meta: re-check the same container rather than start over.
     if (publishing) return unconfirmed(publishing.id, publishing.pub, why);
-    if (st.pub) return recheck();
+    // Once the main container exists only that one may be published: this object may have been restarted
+    // while its publish request was out, before that was saved. A new container could be a second post.
+    if (st.phase === "main") return recheck();
     return { kind: "error", message: why, retryable: true };
   }
 }

@@ -96,6 +96,8 @@ export type PostDTO = {
 };
 
 export type CreatePost = {
+  /** Chosen by the composer: sending the same new post again, after an error, doesn't make a second one. */
+  id?: string;
   text: string;
   mediaIds: string[];
   accountIds: string[];

@@ -455,6 +455,7 @@ describe("disconnectAccount", () => {
     expect(post(draft.id).status).toBe("draft");
     // A scheduled post with another target drops this one; the rest still publishes.
     expect(deliveries(both.id).map((d) => d.account_id)).toEqual([a2]);
+    env.DB.sqlite.prepare("UPDATE deliveries SET run_at = ?").run(Date.now());
     await obj(both.deliveries.find((d) => d.accountId === a2)!.id).alarm();
     expect(post(both.id).status).toBe("published");
     expect(await disconnectAccount(env, a1)).toBe(false);
