@@ -360,6 +360,27 @@ describe("/v1 platform_options", () => {
     expect((await draft(options)).body.metadata).toMatchObject({ tiktok: { title: "T", disableStitch: true }, instagram: { firstComment: "hi" }, facebook: { link: "https://x" } });
   });
 
+  it("a PATCH keeps the options it doesn't mention", async () => {
+    const d = await draft({ tiktok: { privacy_level: "friends", disable_comment: true }, instagram: { trial_reel: true } });
+    const patch = async (o: unknown) => (await call("PATCH", `/posts/${d.body.id}`, { platform_options: o })).body.metadata;
+    expect(await patch({ tiktok: { video_title: "T" } })).toEqual({
+      tiktok: { privacy: "MUTUAL_FOLLOW_FRIENDS", disableComment: true, title: "T" },
+      instagram: { isTrialReel: true },
+    });
+    await env.DB.prepare("UPDATE posts SET options = ? WHERE id = ?").bind(JSON.stringify({ tiktok: { privacyLevel: "SELF_ONLY" } }), d.body.id).run();
+    expect(await patch({ tiktok: { privacy: "public" } })).toEqual({ tiktok: { privacy: "PUBLIC_TO_EVERYONE" } });
+  });
+
+  it("reads `accounts`, the documented other name of `platforms`", async () => {
+    const accounts = (await call("GET", "/accounts")).body.data as { id: string; platform: string }[];
+    const [a, b] = accounts.map((x) => x.id);
+    const made = await call("POST", "/posts", { content: "x", accounts: [a] });
+    expect(made.body.platforms.map((p: any) => p.connected_account_id)).toEqual([a]);
+    const changed = await call("PATCH", `/posts/${made.body.id}`, { accounts: [b] });
+    expect(changed.body.platforms.map((p: any) => p.connected_account_id)).toEqual([b]);
+    expect((await call("PATCH", `/posts/${made.body.id}`, { content: "y" })).body.platforms).toHaveLength(1);
+  });
+
   it("takes labels and limits that are off", async () => {
     expect((await draft({ tiktok: { brand_content: false }, x: { paidPartnership: false, reply_settings: "everyone" } })).status).toBe(201);
   });

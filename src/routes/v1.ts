@@ -290,7 +290,9 @@ type V1Body = {
 async function readBody(c: C): Promise<V1Body> {
   const b = await c.req.json<unknown>();
   if (!b || typeof b !== "object" || Array.isArray(b)) throw new InputError("Body must be a JSON object.");
-  return b as V1Body;
+  // Social0's API documents `accounts` as another name for `platforms`.
+  const { accounts, ...body } = b as V1Body & { accounts?: unknown };
+  return { ...body, platforms: body.platforms ?? accounts };
 }
 
 type Options = Record<string, unknown>;
@@ -446,7 +448,8 @@ v1.get("/posts/:id", async (c) => {
 
 v1.patch("/posts/:id", async (c) => {
   const id = c.req.param("id");
-  if (!(await getPostRow(c.env, id))) return notFound("Post");
+  const post = await getPostRow(c.env, id);
+  if (!post) return notFound("Post");
   const b = await readBody(c);
   const patch: Partial<CreatePost> = {};
   if (b.content !== undefined) {
@@ -457,8 +460,16 @@ v1.patch("/posts/:id", async (c) => {
   if (media) patch.mediaIds = media.map((m) => m.toLowerCase());
   const platforms = stringArray(b.platforms, "platforms");
   if (platforms) patch.accountIds = await resolveAccounts(c, platforms);
-  if (b.platform_options !== undefined) patch.options = platformOptions(b.platform_options);
-  return c.json(detail(await updatePost(c.env, id, patch, origin(c))));
+  if (b.platform_options !== undefined) {
+    // Added to what is set, as on Social0: a new title must not reset the privacy.
+    const old = JSON.parse(post.options || "{}") as Options;
+    // Posts saved by an older version hold the privacy under its other name, which is read first.
+    const tiktok = old.tiktok as Options | undefined;
+    if (tiktok?.privacyLevel) old.tiktok = { ...tiktok, privacy: tiktok.privacyLevel, privacyLevel: undefined };
+    const added = Object.entries(platformOptions(b.platform_options)).map(([p, o]) => [p, { ...(old[p] as object | undefined), ...(o as object | undefined) }]);
+    patch.options = { ...old, ...Object.fromEntries(added) };
+  }
+  return c.json(detail(await updatePost(c.env, id, { ...patch, updatedAt: post.updated_at }, origin(c))));
 });
 
 /** Social0's rule, which the CLI and MCP state: a post that is live or going out is not deleted through the API. */

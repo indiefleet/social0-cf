@@ -85,6 +85,16 @@ describe("instagram publish", () => {
     expect(await step("ok")).toMatchObject({ kind: "done", platformPostId: "m1" });
     expect(await step("bad")).toMatchObject({ kind: "error", message: expect.stringContaining("2207026") });
   });
+  it("says when the first comment was not added", async () => {
+    vi.stubGlobal("fetch", async (u: string) =>
+      u.endsWith("/comments") ? Response.json({ error: { message: "Requires instagram_business_manage_comments" } }, { status: 403 }) : Response.json({ id: "m1", status_code: "FINISHED" }),
+    );
+    const r = await instagram.publish(
+      { account: { platformUserId: "7", tokens: { accessToken: "t" } } } as any,
+      { text: "", media: [media("image/jpeg")], options: { firstComment: "link" }, state: { phase: "main", id: "c1" } },
+    );
+    expect(r).toMatchObject({ kind: "done", platformPostId: "m1", warning: expect.stringContaining("first comment was not added") });
+  });
   it("ignores malformed options instead of failing the post", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ id: "c9" }))));
     const r = await instagram.publish(

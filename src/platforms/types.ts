@@ -63,7 +63,8 @@ export type PublishInput = {
  * return `wait` and are called again with the saved state.
  */
 export type StepResult =
-  | { kind: "done"; platformPostId: string; url: string | null }
+  /** `warning`: the post is live, but something that belongs to it is missing. */
+  | { kind: "done"; platformPostId: string; url: string | null; warning?: string }
   | { kind: "wait"; afterMs: number; state: Record<string, unknown> }
   /** `keepState`: retry from the saved state instead of from the beginning. */
   | { kind: "error"; message: string; retryable: boolean; reconnect?: boolean; keepState?: boolean };

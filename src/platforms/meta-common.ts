@@ -98,8 +98,8 @@ export type ContainerApi = {
   /** Instagram: Bearer header + JSON. Threads: access_token in a form body. */
   bearer: boolean;
   permalink(id: string): Promise<string | null>;
-  /** Best-effort extras once the post is live (never fails the publish). */
-  afterPublish?(id: string): Promise<unknown>;
+  /** Extras once the post is live. They never fail the publish; returns what went wrong, if anything. */
+  afterPublish?(id: string): Promise<string | undefined>;
 };
 
 export type ContainerPlan = {
@@ -236,8 +236,8 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       return { kind: "error", ...f };
     }
     const url = await api.permalink(postId).catch(() => null);
-    await api.afterPublish?.(postId).catch(() => {});
-    return { kind: "done", platformPostId: postId, url };
+    const warning = await api.afterPublish?.(postId).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    return { kind: "done", platformPostId: postId, url, ...(warning ? { warning } : {}) };
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     // The publish request may have reached Meta: re-check the same container rather than start over.

@@ -318,12 +318,13 @@ async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOu
         status: "published",
         platform_post_id: result.platformPostId,
         url: result.url,
-        error: null,
+        error: result.warning ?? null,
         state: "{}",
         published_at: at,
       });
       await refreshPostStatus(env, d.post_id);
       await addEvent(env, d.post_id, "published", `${d.platform}: ${result.url ?? result.platformPostId}`, d.id);
+      if (result.warning) await addEvent(env, d.post_id, "warning", `${d.platform}: ${result.warning}`, d.id);
       return null;
     case "wait":
       await finish({ state: JSON.stringify(result.state) });

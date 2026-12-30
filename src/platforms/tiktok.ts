@@ -207,9 +207,10 @@ export const tiktok: Platform = {
         }
         const { chunkSize, total } = planChunks(video.size);
         // A video has one text on TikTok, `title`: its caption. (`description` is for photo posts and was
-        // dropped, and the post's own text with it.) A title set on its own goes above the text.
+        // dropped, and the post's own text with it.) A title set on its own goes above the text, if both fit.
         const heading = typeof o.title === "string" ? o.title.trim() : "";
-        const caption = truncate(heading && !input.text.trim().startsWith(heading) ? `${heading}\n\n${input.text.trim()}` : input.text, 2200);
+        const both = [heading, input.text.trim()].filter(Boolean).join("\n\n");
+        const caption = truncate(both.length > 2200 || input.text.trim().startsWith(heading) ? input.text : both, 2200);
         const init = await tt("/post/publish/video/init/", token, {
           post_info: {
             privacy_level: privacy,
@@ -242,7 +243,15 @@ export const tiktok: Platform = {
           const maybeSent = next === total - 1 && (st.fails ?? 0) > 0;
           const { start, end } = chunkRange(size, chunkSize, total, next);
           // One chunk in memory at a time: the PUT needs a known length.
-          const body = await new Response(await video.open({ offset: start, length: end - start + 1 })).arrayBuffer();
+          let body: ArrayBuffer;
+          try {
+            body = await new Response(await video.open({ offset: start, length: end - start + 1 })).arrayBuffer();
+          } catch (e) {
+            if (maybeSent) return checkStatus();
+            throw e;
+          }
+          // The last chunk is what publishes the video: if this run stops here, it must not be sent again.
+          if (next === total - 1) await ctx.beforeCreate?.();
           let res: Response | null = null;
           try {
             res = await fetch(uploadUrl, {

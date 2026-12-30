@@ -142,7 +142,12 @@ export const instagram: Platform = {
           return u ? `https://www.instagram.com/${u.replace(/^@/, "")}/` : null;
         },
         afterPublish: firstComment
-          ? (id) => graph(`${BASE}/${id}/comments`, { token, bearer: true, body: { message: firstComment.slice(0, 2200) } })
+          ? async (id) => {
+              const r = await graph(`${BASE}/${id}/comments`, { token, bearer: true, body: { message: firstComment.slice(0, 2200) } });
+              if (r.ok) return undefined;
+              const why = r.data?.error?.message ?? `HTTP ${r.status}`;
+              return `The post is live, but its first comment was not added: ${why} (comments need the instagram_business_manage_comments permission, which this app does not ask for). Add the comment on Instagram.`;
+            }
           : undefined,
       },
       instagramPlan(input.text, input.media, o),
