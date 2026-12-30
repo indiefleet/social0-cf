@@ -5,7 +5,7 @@ import type { CreatePost, MediaDTO, PostDTO } from "../../../src/shared/api";
 import { api, uploadMedia } from "../lib/api";
 import { fromLocalInput, toLocalInput, useApp } from "../lib/app";
 import { fitImage, fmtMB } from "../lib/image";
-import { countChars, countFor, imageByteCap, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
+import { countChars, countFor, imageByteCap, imageTypesFor, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
 import { AccountAvatar } from "../components/PlatformIcon";
 import { ErrorBox, Field, PageHeader, Spinner, button, card, cx, inputCls, useToast } from "../components/ui";
 
@@ -38,6 +38,8 @@ export default function Composer() {
   const [options, setOptions] = useState<Record<string, unknown>>({});
   const [mode, setMode] = useState<"now" | "schedule">("schedule");
   const [when, setWhen] = useState(() => toLocalInput(Date.now() + 3600_000 - (Date.now() % 60_000), tz));
+  /** The post as it was opened: its version, and its exact time (the field can't tell the two 01:30s of a clock change apart). */
+  const [opened, setOpened] = useState<{ updatedAt: number; when?: string; scheduledAt?: number } | null>(null);
   const [loading, setLoading] = useState(!!editId);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,7 +57,9 @@ export default function Composer() {
         setOptions(p.options);
         const tt = p.options.tiktok as { privacy?: string; privacyLevel?: string } | undefined;
         if (tt?.privacyLevel || tt?.privacy) setPrivacy((tt.privacyLevel ?? tt.privacy)!);
-        if (p.scheduledAt) setWhen(toLocalInput(p.scheduledAt, tz));
+        const at = p.scheduledAt ? { when: toLocalInput(p.scheduledAt, tz), scheduledAt: p.scheduledAt } : {};
+        if (at.when) setWhen(at.when);
+        setOpened({ updatedAt: p.updatedAt, ...at });
       })
       .catch((e) => setLoadErr(e.message))
       .finally(() => setLoading(false));
@@ -101,7 +105,7 @@ export default function Composer() {
           if (!VIDEO_TYPES.includes(file.type)) throw new Error(`${file.name} is not MP4, MOV or WebM. Convert it first.`);
           if (file.size > VIDEO_CAP) throw new Error(`${file.name} is ${fmtMB(file.size)}. Videos can be at most 100 MB.`);
         } else if (file.type.startsWith("image/")) {
-          ({ blob, name } = await fitImage(file, imageByteCap(selIds, file.type)));
+          ({ blob, name } = await fitImage(file, imageByteCap(selIds, file.type), imageTypesFor(selIds)));
         } else throw new Error(`${file.name} is not an image or video.`);
         patch({ mime: blob.type || file.type, name });
         const m = await uploadMedia(blob, name, (progress) => patch({ progress }));
@@ -124,7 +128,7 @@ export default function Composer() {
     }
     let scheduledAt: number | null = null;
     if (kind === "publish" && mode === "schedule" || kind === "draft" && mode === "schedule" && when) {
-      scheduledAt = fromLocalInput(when, tz);
+      scheduledAt = opened?.scheduledAt && opened.when === when ? opened.scheduledAt : fromLocalInput(when, tz);
       if (kind === "publish" && !(scheduledAt > Date.now())) return setFormErr("Pick a time in the future.");
     }
     const body: CreatePost = {
@@ -136,7 +140,7 @@ export default function Composer() {
     };
     setBusy(true);
     try {
-      await (editId ? api("PATCH", `/api/posts/${editId}`, body) : api("POST", "/api/posts", body));
+      await (editId ? api("PATCH", `/api/posts/${editId}`, { ...body, updatedAt: opened?.updatedAt }) : api("POST", "/api/posts", body));
       await reload();
       toast(kind === "draft" ? "Draft saved." : mode === "now" ? "Publishing now." : "Post scheduled.");
       // A post sent now is "publishing" for a while; it shows on the default tab, not under Published.

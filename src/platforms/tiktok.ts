@@ -214,6 +214,9 @@ export const tiktok: Platform = {
           post_info: {
             privacy_level: privacy,
             title: caption || undefined,
+            // Listed as required in TikTok's reference.
+            brand_content_toggle: false,
+            brand_organic_toggle: false,
             disable_comment: o.disableComment === true || undefined,
             disable_duet: o.disableDuet === true || undefined,
             disable_stitch: o.disableStitch === true || undefined,

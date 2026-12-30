@@ -296,12 +296,28 @@ describe("/v1 idempotency when things differ or go wrong", () => {
     const batch = env.DB.batch.bind(env.DB);
     let calls = 0;
     env.DB.batch = (async (stmts: never) => {
-      if (JSON.stringify(stmts).includes("UPDATE idempotency") && calls++ === 0) throw new Error("D1_ERROR: outage");
+      if (JSON.stringify(stmts).includes("UPDATE idempotency SET response = ?, created_at") && calls++ === 0) throw new Error("D1_ERROR: outage");
       return batch(stmts);
     }) as typeof env.DB.batch;
     const r = await send("first");
     expect(r.status).toBe(202);
     expect(calls).toBe(1);
+    // The retry finds the same post, not a second one.
+    const again = await send("first");
+    expect(again.status).toBe(202);
+    expect(again.body.post_id).toBe(r.body.post_id);
+  });
+
+  it("a post deleted since is made again, not reported as scheduled", async () => {
+    const go = () =>
+      call("POST", "/posts/schedule", { content: "later", platforms: ["bluesky"], scheduledAt: new Date(Date.now() + 3600_000).toISOString().slice(0, 16) + ":00Z" }, { "idempotency-key": "again" });
+    const first = await go();
+    expect((await go()).body.post_id).toBe(first.body.post_id);
+    await call("DELETE", `/posts/${first.body.post_id}`);
+    const second = await go();
+    expect(second.status).toBe(201);
+    expect(second.body.post_id).not.toBe(first.body.post_id);
+    expect((await call("GET", `/posts/${second.body.post_id}`)).status).toBe(200);
   });
 });
 

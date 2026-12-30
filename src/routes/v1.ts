@@ -93,8 +93,15 @@ async function noteFailedJob(c: C, status: number, body: unknown): Promise<unkno
  * agent call never posts twice. The key is claimed before the work runs, so two
  * concurrent requests with one key cannot both publish: the second gets 409. A key that
  * comes back with another body is refused: replaying would report a post that was never made.
+ *
+ * `run` hands `savePost` to createPost, which records the post's id in the transaction that saves
+ * the post: if anything fails after that, a retry answers with `respond` for that post.
  */
-async function idempotent(c: C, run: () => Promise<Response>): Promise<Response> {
+async function idempotent(
+  c: C,
+  run: (savePost?: (postId: string) => D1PreparedStatement) => Promise<Response>,
+  respond?: (p: PostDTO) => Response,
+): Promise<Response> {
   const raw = c.req.header("idempotency-key");
   if (!raw) return run();
   if (raw.length > 255) return apiError("validation_error", "Idempotency-Key must be at most 255 characters.");
@@ -111,16 +118,28 @@ async function idempotent(c: C, run: () => Promise<Response>): Promise<Response>
     const hit = await db.prepare("SELECT response FROM idempotency WHERE key = ?").bind(k).first<{ response: string }>();
     if (!hit || hit.response === PENDING)
       return apiError("idempotency_conflict", "A request with this Idempotency-Key is still running. Retry in a few seconds.", 409);
-    const { status, body, fingerprint: first } = JSON.parse(hit.response) as { status: number; body: unknown; fingerprint?: string };
+    const { status, body, postId, fingerprint: first } = JSON.parse(hit.response) as { status: number; body: unknown; postId?: string; fingerprint?: string };
     if (first && first !== fingerprint)
       return apiError("idempotency_key_reused", "This Idempotency-Key was already used with a different request body. Use a new key for a new request.", 422);
+    // A draft or scheduled post that was deleted since: answering with it would report a post that doesn't exist.
+    const ids = body as { id?: string; post_id?: string } | undefined;
+    const madeId = postId ?? (status === 201 ? (ids?.post_id ?? ids?.id) : undefined);
+    const made = madeId ? await one(c, madeId) : null;
+    if (madeId && !made) {
+      await db.prepare("DELETE FROM idempotency WHERE key = ? AND response = ?").bind(k, hit.response).run();
+      return idempotent(c, run, respond);
+    }
+    if (postId && made && respond) {
+      const res = respond(made);
+      return Response.json(await noteFailedJob(c, res.status, await res.json()), { status: res.status, headers: { "idempotent-replayed": "true" } });
+    }
     return Response.json(await noteFailedJob(c, status, body), { status, headers: { "idempotent-replayed": "true" } });
   }
 
   const release = () => db.prepare("DELETE FROM idempotency WHERE key = ? AND response = ?").bind(k, PENDING).run();
   let res: Response;
   try {
-    res = await run();
+    res = await run((postId) => db.prepare("UPDATE idempotency SET response = ? WHERE key = ?").bind(JSON.stringify({ postId, fingerprint }), k));
   } catch (e) {
     await release();
     throw e;
@@ -413,11 +432,11 @@ v1.get("/posts", async (c) => {
   return c.json({ data, pagination: { page, limit, total, total_pages: Math.ceil(total / limit) } });
 });
 
+const drafted = (c: C, p: PostDTO) => c.json(detail(p), 201);
+const scheduled = (c: C, p: PostDTO) => c.json({ post_id: p.id, scheduled_at: iso(p.scheduledAt), status: "scheduled" }, 201);
+
 v1.post("/posts", (c) =>
-  idempotent(c, async () => {
-    const p = await createPost(c.env, await toCreate(c, await readBody(c), null, true), origin(c));
-    return c.json(detail(p), 201);
-  }),
+  idempotent(c, async (save) => drafted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, true), origin(c), save)), (p) => drafted(c, p)),
 );
 
 v1.get("/posts/:id", async (c) => {
@@ -504,16 +523,19 @@ v1.post("/posts/:id/schedule", async (c) => {
 });
 
 v1.post("/posts/publish", (c) =>
-  idempotent(c, async () => accepted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, false), origin(c)))),
+  idempotent(c, async (save) => accepted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, false), origin(c), save)), (p) => accepted(c, p)),
 );
 
 v1.post("/posts/schedule", (c) =>
-  idempotent(c, async () => {
-    const b = await readBody(c);
-    const at = await parseWhen(c, b);
-    const p = await createPost(c.env, await toCreate(c, b, at, false), origin(c));
-    return c.json({ post_id: p.id, scheduled_at: iso(p.scheduledAt), status: "scheduled" }, 201);
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const b = await readBody(c);
+      const at = await parseWhen(c, b);
+      return scheduled(c, await createPost(c.env, await toCreate(c, b, at, false), origin(c), save));
+    },
+    (p) => scheduled(c, p),
+  ),
 );
 
 /** Same shape as Social0: ids deleted, and the ones that could not be with why. */
@@ -530,7 +552,7 @@ v1.post("/posts/bulk-delete", async (c) => {
 });
 
 /** A new post with the same content and the accounts that are still connected. */
-async function copyOf(c: C, src: PostRow, publish: boolean) {
+async function copyOf(c: C, src: PostRow, publish: boolean, save?: (postId: string) => D1PreparedStatement) {
   const connected = new Set((await listAccountRows(c.env)).map((r) => r.id));
   const dels = await deliveriesFor(c.env, [src.id]);
   return createPost(
@@ -544,21 +566,30 @@ async function copyOf(c: C, src: PostRow, publish: boolean) {
       draft: !publish,
     },
     origin(c),
+    save,
   );
 }
 
 v1.post("/posts/:id/duplicate", (c) =>
-  idempotent(c, async () => {
-    const src = await getPostRow(c.env, c.req.param("id"));
-    return src ? c.json(detail(await copyOf(c, src, false)), 201) : notFound("Post");
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const src = await getPostRow(c.env, c.req.param("id"));
+      return src ? drafted(c, await copyOf(c, src, false, save)) : notFound("Post");
+    },
+    (p) => drafted(c, p),
+  ),
 );
 
 v1.post("/posts/:id/post-again", (c) =>
-  idempotent(c, async () => {
-    const src = await getPostRow(c.env, c.req.param("id"));
-    return src ? accepted(c, await copyOf(c, src, true)) : notFound("Post");
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const src = await getPostRow(c.env, c.req.param("id"));
+      return src ? accepted(c, await copyOf(c, src, true, save)) : notFound("Post");
+    },
+    (p) => accepted(c, p),
+  ),
 );
 
 const notHere = () => apiError("not_available", "Auto-plug and auto-repost are hosted Social0 features (social0.app).", 501);

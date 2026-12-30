@@ -395,6 +395,37 @@ describe("refreshPostStatus", () => {
   });
 });
 
+describe("two changes at once", () => {
+  it("publish now refuses when an edit lands in between, instead of leaving the post stuck", async () => {
+    const p = await createPost(env, { text: "old", mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + 72 * HOUR });
+    const batch = env.DB.batch.bind(env.DB);
+    env.DB.batch = (async (s: never) => {
+      env.DB.batch = batch;
+      await updatePost(env, p.id, { text: "new" });
+      return batch(s);
+    }) as typeof env.DB.batch;
+    await expect(publishExisting(env, p.id)).rejects.toThrow(/changed/);
+    expect((await publishExisting(env, p.id)).status).toBe("publishing");
+  });
+
+  it("an editor opened on an older version doesn't undo what changed since", async () => {
+    const p = await createPost(env, { text: "v1", mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + HOUR });
+    const edited = await updatePost(env, p.id, { text: "v2" });
+    await expect(updatePost(env, p.id, { text: "v1!", updatedAt: p.updatedAt })).rejects.toThrow(/changed/);
+    expect((await updatePost(env, p.id, { text: "v3", updatedAt: edited.updatedAt })).text).toBe("v3");
+  });
+
+  it("finds a long text with quotes, % and _ in it", async () => {
+    const text = `100% "sure"_${"é".repeat(80)}`;
+    await createPost(env, { text, mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + HOUR });
+    const before = env.DB.log.length;
+    expect((await listPosts(env, { search: text.toUpperCase().replace(/É/g, "é") })).total).toBe(1);
+    expect((await listPosts(env, { search: "100_" })).total).toBe(0);
+    // D1 refuses LIKE patterns over 50 bytes; the SQLite used here does not.
+    expect(env.DB.log.slice(before).join()).not.toMatch(/ LIKE /);
+  });
+});
+
 describe("disconnectAccount", () => {
   it("a failed post can be sent again, and edited, for the accounts that are left", async () => {
     const [a1, a2] = [await account("x", "u1"), await account("bluesky", "u2")];

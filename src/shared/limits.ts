@@ -71,6 +71,17 @@ export function imageByteCap(platforms: readonly PlatformId[], mime: string): nu
   return Math.min(DEFAULT_IMAGE_CAP, ...platforms.map((p) => IMAGE_BYTE_CAPS[p]?.[kind] ?? DEFAULT_IMAGE_CAP));
 }
 
+const IMAGE_TYPES: Partial<Record<PlatformId, readonly string[]>> = {
+  instagram: ["image/jpeg"],
+  threads: ["image/jpeg", "image/png"],
+  facebook: ["image/jpeg", "image/png", "image/gif"],
+  linkedin: ["image/jpeg", "image/png", "image/gif"],
+};
+/** Image types all of these platforms document; the composer converts the others to JPEG. */
+export function imageTypesFor(platforms: readonly PlatformId[]): string[] {
+  return UPLOAD_IMAGE_TYPES.filter((t) => platforms.every((p) => IMAGE_TYPES[p]?.includes(t) ?? true));
+}
+
 /** Why this platform's publisher would refuse these files (reads after its name), or null. */
 export function mediaProblem(platform: PlatformId, media: readonly { mime: string; size: number }[]): string | null {
   const images = media.filter((m) => m.mime.startsWith("image/"));
@@ -79,6 +90,12 @@ export function mediaProblem(platform: PlatformId, media: readonly { mime: strin
     if (cap && m.size > cap) return `accepts ${m.mime === "image/gif" ? "GIFs" : "images"} up to ${cap % MB ? cap / 1_000_000 : cap / MB} MB.`;
   }
   if (platform === "x" && images.length > 1 && images.some((m) => m.mime === "image/gif")) return "allows a GIF only on its own.";
+  if (platform === "instagram" || platform === "threads") {
+    // Instagram documents JPEG only, but PNG is let through: it was never seen refused here.
+    if (images.some((m) => m.mime !== "image/jpeg" && m.mime !== "image/png")) return "accepts JPG and PNG images only.";
+    if (media.some((m) => m.mime === "video/webm")) return "accepts MP4 and MOV video only.";
+  }
+  if (platform === "facebook" && images.some((m) => m.mime === "image/webp")) return "accepts JPG, PNG and GIF images only.";
   if (platform === "linkedin") {
     if (images.some((m) => m.mime === "image/webp")) return "accepts JPG, PNG and GIF images only.";
     if (media.some((m) => m.mime.startsWith("video/") && m.mime !== "video/mp4")) return "accepts MP4 video only.";

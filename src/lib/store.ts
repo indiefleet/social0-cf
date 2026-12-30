@@ -221,6 +221,7 @@ export async function postDTOs(env: Env, rows: PostRow[], base?: string): Promis
     scheduledAt: r.scheduled_at,
     publishedAt: r.published_at,
     createdAt: r.created_at,
+    updatedAt: r.updated_at,
     deliveries: dels
       .filter((d) => d.post_id === r.id)
       .map((d) => ({

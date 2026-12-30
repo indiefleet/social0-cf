@@ -89,6 +89,8 @@ export type PostDTO = {
   scheduledAt: number | null;
   publishedAt: number | null;
   createdAt: number;
+  /** Version of the post: an edit sends back the one it started from. */
+  updatedAt: number;
   deliveries: DeliveryDTO[];
   events?: { type: string; message: string | null; createdAt: number }[];
 };

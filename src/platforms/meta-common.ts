@@ -129,7 +129,9 @@ export function readStatus(label: string, field: "status" | "status_code", g: Gr
   const s = g.data?.[field];
   if (s === "FINISHED" || s === "PUBLISHED") return "ready";
   if (s === "ERROR" || s === "EXPIRED") {
-    const detail = typeof g.data?.error_message === "string" ? g.data.error_message.trim() : "";
+    // Threads explains itself in `error_message`, Instagram in `status`.
+    const raw = field === "status" ? g.data?.error_message : g.data?.status;
+    const detail = typeof raw === "string" ? raw.trim() : "";
     return {
       error:
         s === "EXPIRED"
@@ -155,7 +157,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
   const n = st.n ?? 0;
   const create = (body: Record<string, unknown>) =>
     graph(`${api.base}/${api.userId}/${api.createPath}`, { token: api.token, bearer: api.bearer, body, form: !api.bearer });
-  const status = (id: string) => graph(`${api.base}/${id}?fields=${api.statusField},error_message`, { token: api.token, bearer: api.bearer });
+  const status = (id: string) => graph(`${api.base}/${id}?fields=${api.statusField === "status" ? "status,error_message" : "status_code,status"}`, { token: api.token, bearer: api.bearer });
   const waitOrTimeout = (state: ContainerState): StepResult =>
     n >= MAX_POLLS
       ? { kind: "error", message: `${api.label} media did not become ready in time. Try a smaller file, or try again.`, retryable: false }

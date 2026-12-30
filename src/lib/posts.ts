@@ -7,6 +7,8 @@ import { addEvent, D1_MAX_PARAMS, deliveriesFor, getMediaRows, getPostRow, postD
 
 export class InputError extends Error {}
 
+const CHANGED = "This post changed while you were editing it, or started publishing. Reload and try again.";
+
 type AccountLite = { id: string; platform: string; status: string };
 
 async function connectedIds(env: Env, accountIds: string[]): Promise<Set<string>> {
@@ -41,7 +43,8 @@ export async function validatePost(env: Env, input: CreatePost): Promise<Account
   return accounts;
 }
 
-export async function createPost(env: Env, input: CreatePost, base?: string): Promise<PostDTO> {
+/** `alsoSave` adds a statement to the transaction that saves the post. */
+export async function createPost(env: Env, input: CreatePost, base?: string, alsoSave?: (postId: string) => D1PreparedStatement): Promise<PostDTO> {
   const accounts = await validatePost(env, input);
   const id = crypto.randomUUID();
   const t = Date.now();
@@ -70,6 +73,7 @@ export async function createPost(env: Env, input: CreatePost, base?: string): Pr
   // In the same transaction: once the post is saved it will publish, so a later failure here would
   // make the client send it again.
   stmts.push(env.DB.prepare("INSERT INTO events (post_id, type, created_at) VALUES (?, ?, ?)").bind(id, status, t));
+  if (alsoSave) stmts.push(alsoSave(id));
   await env.DB.batch(stmts);
   if (!input.draft) await armDeliveries(env, deliveryIds, runAt);
   return (await postDTOs(env, [(await getPostRow(env, id))!], base))[0];
@@ -106,10 +110,12 @@ async function cancelQuietly(env: Env, deliveryIds: string[]): Promise<void> {
  * Accounts that already have the post (a partly published post rescheduled for a retry) keep
  * their delivery and are never sent it again.
  */
-export async function updatePost(env: Env, id: string, patch: Partial<CreatePost>, base?: string): Promise<PostDTO> {
+export async function updatePost(env: Env, id: string, patch: Partial<CreatePost> & { updatedAt?: number }, base?: string): Promise<PostDTO> {
   const post = await getPostRow(env, id);
   if (!post) throw new InputError("Post not found.");
   if (post.status !== "draft" && post.status !== "scheduled") throw new InputError("Only drafts and scheduled posts can be edited.");
+  // The editor was opened on an older version: saving it would undo what changed since.
+  if (patch.updatedAt !== undefined && patch.updatedAt !== post.updated_at) throw new InputError(CHANGED);
   const old = await deliveriesFor(env, [id]);
   if (old.some((d) => d.status === "running")) throw new InputError("This post is already publishing.");
   const merged: CreatePost = {
@@ -156,7 +162,7 @@ export async function updatePost(env: Env, id: string, patch: Partial<CreatePost
     ),
   ]);
   if (!results[results.length - 1].meta.changes)
-    throw new InputError("This post changed while you were editing it, or started publishing. Reload and try again.");
+    throw new InputError(CHANGED);
 
   if (post.status === "scheduled") await cancelQuietly(env, replaced);
   await addEvent(env, id, status, null);
@@ -223,14 +229,22 @@ export async function publishExisting(env: Env, id: string, opts: { onlyFailed?:
   const runAt = opts.at && opts.at > t ? opts.at : t;
   const scheduled = runAt > t;
   const results = await env.DB.batch([
-    // Only if it's still in the state we read: an alarm may have just claimed a pending delivery.
+    // Only if it's still in the state we read: an alarm may have just claimed a pending delivery,
+    // or an edit replaced them all, which left the post "publishing" with nothing on its way.
     ...targets.map((d) =>
       env.DB.prepare(
-        "UPDATE deliveries SET status = 'pending', attempts = 0, error = NULL, state = '{}', run_at = ?, updated_at = ? WHERE id = ? AND status = ?",
-      ).bind(runAt, t, d.id, d.status),
+        "UPDATE deliveries SET status = 'pending', attempts = 0, error = NULL, state = '{}', run_at = ?, updated_at = ? WHERE id = ? AND status = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)",
+      ).bind(runAt, t, d.id, d.status, id, post.updated_at),
     ),
-    env.DB.prepare("UPDATE posts SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ?").bind(scheduled ? "scheduled" : "publishing", runAt, t, id),
+    env.DB.prepare("UPDATE posts SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ? AND updated_at = ?").bind(
+      scheduled ? "scheduled" : "publishing",
+      runAt,
+      Math.max(t, post.updated_at + 1),
+      id,
+      post.updated_at,
+    ),
   ]);
+  if (!results[results.length - 1].meta.changes) throw new InputError("This post changed at the same moment. Check it, then try again.");
   const reset = targets.filter((_, i) => results[i].meta.changes);
   await addEvent(env, id, opts.onlyFailed ? "retry" : scheduled ? "scheduled" : "publishing", null);
   await armDeliveries(env, reset.map((d) => d.id), runAt);
@@ -297,7 +311,8 @@ export async function listPosts(
   if (q.to) where.push("COALESCE(scheduled_at, created_at) < ?"), args.push(q.to);
   if (q.accountId) where.push("id IN (SELECT post_id FROM deliveries WHERE account_id = ?)"), args.push(q.accountId);
   if (q.platform) where.push("id IN (SELECT post_id FROM deliveries WHERE platform = ?)"), args.push(q.platform);
-  if (q.search) where.push("text LIKE ? ESCAPE '\\'"), args.push(`%${q.search.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
+  // Not LIKE: D1 refuses a pattern over 50 bytes.
+  if (q.search) where.push("instr(lower(text), lower(?)) > 0"), args.push(q.search);
   const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const order = q.status === "scheduled" ? "scheduled_at ASC" : "COALESCE(published_at, scheduled_at, created_at) DESC";
   const [rows, count] = await env.DB.batch([

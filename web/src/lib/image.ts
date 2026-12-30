@@ -1,14 +1,11 @@
-import { UPLOAD_IMAGE_TYPES } from "../../../src/shared/limits";
-
-const ACCEPTED: readonly string[] = UPLOAD_IMAGE_TYPES;
 
 /**
  * Downscale/re-encode an image in the browser until it fits maxBytes. Returns the
- * original if it already fits and is a type the Worker accepts; anything else the
+ * original if it already fits and is an accepted type; anything else the
  * browser can decode (AVIF, BMP, HEIC on Safari) is converted to JPEG.
  */
-export async function fitImage(file: File, maxBytes: number): Promise<{ blob: Blob; name: string }> {
-  if (file.size <= maxBytes && ACCEPTED.includes(file.type)) return { blob: file, name: file.name };
+export async function fitImage(file: File, maxBytes: number, accepted: readonly string[]): Promise<{ blob: Blob; name: string }> {
+  if (file.size <= maxBytes && (accepted.includes(file.type) || file.type === "image/gif")) return { blob: file, name: file.name };
   // Canvas flattens animation, so an oversized GIF cannot be shrunk here.
   if (file.type === "image/gif") throw new Error(`${file.name} is an animated GIF over ${fmtMB(maxBytes)}. Use a smaller GIF or a video.`);
   const bmp = await createImageBitmap(file).catch(() => null);

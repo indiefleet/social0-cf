@@ -193,8 +193,8 @@ api.get("/posts/:id", async (c) => {
 api.patch("/posts/:id", async (c) => {
   const id = c.req.param("id");
   if (!(await getPostRow(c.env, id))) return err("Not found.", 404);
-  const body = await c.req.json<Partial<CreatePost>>();
-  return c.json(await updatePost(c.env, id, normalizePatch(body), new URL(c.req.url).origin));
+  const body = await c.req.json<Partial<CreatePost> & { updatedAt?: number }>();
+  return c.json(await updatePost(c.env, id, { ...normalizePatch(body), ...(typeof body.updatedAt === "number" ? { updatedAt: body.updatedAt } : {}) }, new URL(c.req.url).origin));
 });
 
 api.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : err("Not found.", 404)));

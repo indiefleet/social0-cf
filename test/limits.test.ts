@@ -32,6 +32,12 @@ it("refuses text the publisher would cut or reject for its length", async () => 
   await expect(check("x", "a".repeat(278) + family)).resolves.toHaveLength(1);
 });
 
+it("refuses file types Instagram, Threads and Facebook don't take", async () => {
+  for (const [p, mime] of [["instagram", "image/webp"], ["instagram", "image/gif"], ["instagram", "video/webm"], ["threads", "image/webp"], ["facebook", "image/webp"]] as const)
+    await expect(check(p as never, "t", [[mime, 1000]]), `${p} ${mime}`).rejects.toThrow(/accepts/);
+  await expect(check("threads", "t", [["image/png", 1000]])).resolves.toHaveLength(1);
+});
+
 it("counts an emoji on Threads as its UTF-8 bytes, as Threads does", async () => {
   await expect(check("threads", `${"a".repeat(496)}😀`)).resolves.toHaveLength(1);
   await expect(check("threads", `${"a".repeat(497)}😀`)).rejects.toThrow(/has 501/);
