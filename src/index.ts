@@ -32,7 +32,7 @@ async function rememberOrigin(env: Env, url: URL): Promise<void> {
 
 app.use("*", async (c, next) => {
   if (!c.env.ADMIN_PASSWORD || !c.env.ENCRYPTION_KEY)
-    return c.text("Setup isn't finished: set the ADMIN_PASSWORD and ENCRYPTION_KEY secrets (npm run setup, or the Cloudflare dashboard > Settings > Variables).", 500);
+    return c.text("Setup isn't finished: set the ADMIN_PASSWORD and ENCRYPTION_KEY secrets (npm run setup, or the Cloudflare dashboard > Settings > Variables and Secrets, type Secret).", 500);
   await ensureSchema(c.env.DB);
   await rememberOrigin(c.env, new URL(c.req.url));
   await next();

@@ -1,10 +1,14 @@
 // The guided setup script's decisions (scripts/setup-lib.mjs).
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { command, deployQuestion, parseSecretNames, planSecrets } from "../scripts/setup-lib.mjs";
+
+it("a deploy keeps variables set in the dashboard, an ENCRYPTION_KEY saved as text among them", () => {
+  expect(readFileSync("wrangler.jsonc", "utf8")).toMatch(/^\s*"keep_vars": true,$/m);
+});
 
 it("names the next step when wrangler wanted to ask something", () => {
   expect(deployQuestion("? Would you like to register a workers.dev subdomain now?")).toMatch(/run `npm run setup` again/);

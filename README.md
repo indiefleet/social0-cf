@@ -22,13 +22,13 @@ Not included (hosted Social0 only): teams and workspaces, analytics, inbox, auto
 
 ### Option 1: the button
 
-1. Click **Deploy to Cloudflare** above. Cloudflare forks this repo into your GitHub account and creates the Worker, the D1 database and the R2 bucket.
+1. Click **Deploy to Cloudflare** above. Cloudflare copies this repo into your GitHub account and creates the Worker, the D1 database and the R2 bucket.
 2. When it asks for secrets, set:
    - `ADMIN_PASSWORD`: the password you'll sign in with (12+ characters).
    - `ENCRYPTION_KEY`: any long random string. Run `openssl rand -base64 32` to make one. **Don't lose it.** Your connected accounts can't be decrypted without it.
 3. Open your `*.workers.dev` URL and sign in.
 
-If you skipped the secrets, add them in the Cloudflare dashboard under **Workers & Pages > social0 > Settings > Variables and Secrets**, then reload.
+If you skipped the secrets, add them in the Cloudflare dashboard under **Workers & Pages > social0 > Settings > Variables and Secrets** with the type **Secret**, then reload.
 
 ### Option 2: from a terminal
 
@@ -44,7 +44,18 @@ npm run setup
 
 ### Updating
 
-With the button, your fork redeploys on every push. Pull upstream changes into your fork from GitHub's **Sync fork**. From a terminal:
+With the button, your copy of the repo redeploys on every push. It is a copy, not a GitHub fork, so there is no **Sync fork** button. Clone it and merge the new version:
+
+```bash
+git clone https://github.com/<you>/<your-copy> && cd <your-copy>
+git remote add upstream https://github.com/indiefleet/social0-cf
+git fetch upstream
+git merge upstream/main --allow-unrelated-histories -X theirs --no-commit
+git diff --cached wrangler.jsonc   # a line with your database_id must not be removed: put it back if it is
+git commit -m "Update Social0" && git push
+```
+
+If you deployed from a terminal:
 
 ```bash
 git pull && npm install && npm run deploy
