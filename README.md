@@ -52,7 +52,7 @@ git remote add upstream https://github.com/indiefleet/social0-cf
 git fetch upstream
 git merge upstream/main --allow-unrelated-histories -X theirs --no-commit
 git diff --cached wrangler.jsonc   # a line with your database_id must not be removed: put it back if it is
-git commit -m "Update Social0" && git push
+git commit -am "Update Social0" && git push
 ```
 
 If you deployed from a terminal:
