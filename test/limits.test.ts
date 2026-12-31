@@ -38,6 +38,11 @@ it("refuses file types Instagram, Threads and Facebook don't take", async () => 
   await expect(check("threads", "t", [["image/png", 1000]])).resolves.toHaveLength(1);
 });
 
+it("refuses text over Bluesky's 3000 bytes before it is scheduled", async () => {
+  await expect(check("bluesky", "👨‍👩‍👧‍👦".repeat(121))).rejects.toThrow(/3000 bytes/);
+  await expect(check("bluesky", "あ".repeat(300))).resolves.toHaveLength(1);
+});
+
 it("counts an emoji on Threads as its UTF-8 bytes, as Threads does", async () => {
   await expect(check("threads", `${"a".repeat(496)}😀`)).resolves.toHaveLength(1);
   await expect(check("threads", `${"a".repeat(497)}😀`)).rejects.toThrow(/has 501/);

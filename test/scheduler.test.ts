@@ -426,6 +426,13 @@ describe("two changes at once", () => {
   });
 });
 
+it("lists the newest draft first, whatever time is planned for an older one", async () => {
+  const acc = await account();
+  await createPost(env, { text: "older", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR, draft: true });
+  await createPost(env, { text: "newest", mediaIds: [], accountIds: [acc], scheduledAt: null, draft: true });
+  expect((await listPosts(env, { status: "draft", limit: 1 })).rows[0].text).toBe("newest");
+});
+
 describe("disconnectAccount", () => {
   it("a failed post can be sent again, and edited, for the accounts that are left", async () => {
     const [a1, a2] = [await account("x", "u1"), await account("bluesky", "u2")];

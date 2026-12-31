@@ -61,12 +61,15 @@ function trimUrl(url: string): string {
   }
 }
 
+/** Ends at Chinese and Japanese punctuation too: `https://x.com/a。` linked to an address with the full stop in it. */
+const LINK = /https?:\/\/[^\s<>\u3001-\u3003\u3008-\u3011\u3014-\u301f\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f\u2026]+/gi;
+
 /** Find links, @mentions and #hashtags. Offsets are UTF-16 code units; value is the uri / handle / tag. */
 export function findSpans(text: string): Span[] {
   const spans: Span[] = [];
   const overlaps = (s: number, e: number) => spans.some((p) => s < p.end && e > p.start);
 
-  for (const m of text.matchAll(/https?:\/\/[^\s<>]+/gi)) {
+  for (const m of text.matchAll(LINK)) {
     const url = trimUrl(m[0]);
     if (url.length > "https://".length) spans.push({ start: m.index!, end: m.index! + url.length, kind: "link", value: url });
   }

@@ -50,6 +50,11 @@ describe("rich text", () => {
     expect(facets.map((f) => f.features[0].$type.split("#")[1])).toEqual(["mention", "tag", "link"]);
   });
 
+  it("ends a link at Japanese punctuation", () => {
+    const links = (text: string) => findSpans(text).filter((s) => s.kind === "link").map((s) => s.value);
+    expect(links("詳しくは https://example.com/news。「https://example.com/b」（https://example.com/a）を見る")).toEqual(["https://example.com/news", "https://example.com/b", "https://example.com/a"]);
+    expect(links("https://例え.jp/あ https://x.org/日本_(曖昧)")).toEqual(["https://例え.jp/あ", "https://x.org/日本_(曖昧)"]);
+  });
   it("ignores numeric-only hashtags", () => {
     expect(findSpans("#123 #a1")).toHaveLength(1);
   });

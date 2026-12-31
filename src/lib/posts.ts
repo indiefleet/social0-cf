@@ -32,6 +32,7 @@ export async function validatePost(env: Env, input: CreatePost): Promise<Account
     if (!p) continue;
     const chars = countFor(p.id, input.text);
     if (chars > p.limits.maxChars) throw new InputError(`${p.name} allows ${p.limits.maxChars} characters; this post has ${chars}.`);
+    if (p.id === "bluesky" && new TextEncoder().encode(input.text).length > 3000) throw new InputError("Bluesky allows 3000 bytes of text; this post has more (an emoji can take 25). Shorten it.");
     if (!p.limits.textOnly && !media.length) throw new InputError(`${p.name} needs an image or video.`);
     if (images > p.limits.maxImages) throw new InputError(`${p.name} allows up to ${p.limits.maxImages} images.`);
     if (videos && !p.limits.allowsVideo) throw new InputError(`${p.name} can't post video here.`);
@@ -356,7 +357,8 @@ export async function listPosts(
   // Not LIKE: D1 refuses a pattern over 50 bytes.
   if (q.search) where.push("instr(lower(text), lower(?)) > 0"), args.push(q.search);
   const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const order = q.status === "scheduled" ? "scheduled_at ASC" : "COALESCE(published_at, scheduled_at, created_at) DESC";
+  // A draft's planned time says nothing about its age: `social0 publish latest` takes the first one.
+  const order = q.status === "scheduled" ? "scheduled_at ASC" : q.status === "draft" ? "created_at DESC, rowid DESC" : "COALESCE(published_at, scheduled_at, created_at) DESC";
   const [rows, count] = await env.DB.batch([
     env.DB.prepare(`SELECT * FROM posts ${w} ORDER BY ${order} LIMIT ? OFFSET ?`).bind(...args, q.limit ?? 100, q.offset ?? 0),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM posts ${w}`).bind(...args),
