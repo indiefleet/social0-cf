@@ -51,17 +51,17 @@ git clone https://github.com/<you>/<your-copy> && cd <your-copy>
 git remote add upstream https://github.com/indiefleet/social0-cf
 git fetch upstream
 git merge upstream/main --allow-unrelated-histories -X theirs --no-commit
-git diff --cached wrangler.jsonc   # a line with your database_id must not be removed: put it back if it is
+git diff --cached wrangler.jsonc   # your own name, database_name, database_id and bucket_name must stay: put them back if they changed
 git commit -am "Update Social0" && git push
 ```
 
 If you deployed from a terminal:
 
 ```bash
-git pull && npm install && npm run deploy
+git pull --autostash && npm install && npm run deploy
 ```
 
-The database schema upgrades itself on the first request after a deploy.
+The database schema upgrades itself on the first request after a deploy. Before you go back to an older version, wait until no post shows "Publishing": the older code would upload a Facebook video that is still being processed again.
 
 ## Connect your platforms
 

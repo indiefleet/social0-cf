@@ -97,7 +97,7 @@ async function main() {
   if (generated) console.log(`\nGenerated admin password: \x1b[1m${generated}\x1b[0m  (save it in your password manager now)`);
   console.log(`\n\x1b[32mDone.\x1b[0m Open ${url ?? "your workers.dev URL"} and sign in with your admin password.`);
   console.log("Next: Connections > Bluesky takes 2 minutes. Guides: https://docs.social0.app/self-host");
-  console.log("Update later with: git pull && npm install && npm run deploy");
+  console.log("Update later with: git pull --autostash && npm install && npm run deploy");
 }
 
 main().catch((e) => {
