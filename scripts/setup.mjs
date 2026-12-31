@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline/promises";
-import { command, parseSecretNames, planSecrets, r2Disabled } from "./setup-lib.mjs";
+import { command, deployQuestion, parseSecretNames, planSecrets, r2Disabled } from "./setup-lib.mjs";
 
 /** Run npm/npx. `input` is written to stdin (secrets go in this way, never as arguments). */
 function run(bin, args, { input, capture = false } = {}) {
@@ -39,8 +39,17 @@ async function main() {
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   step(2, "Choose your admin password (at least 12 characters). Leave empty to keep your current one, or to generate one on a first setup.");
-  const typedPassword = (await rl.question("Admin password: ")).trim();
+  // Without a terminal the input just ends, and the script used to stop here without a word, as if it had worked.
+  const answer = await new Promise((resolve) => {
+    rl.once("close", () => resolve(null));
+    rl.question("Admin password: ").then(resolve, () => resolve(null));
+  });
+  if (answer === null) {
+    console.error("\nNothing was typed and there is no terminal to ask on. Run `npm run setup` in a terminal. Nothing was deployed.");
+    process.exit(1);
+  }
   rl.close();
+  const typedPassword = answer.trim();
   if (typedPassword && typedPassword.length < 12) {
     console.error("That's too short. Run `npm run setup` again.");
     process.exit(1);
@@ -54,6 +63,8 @@ async function main() {
   if (dep.status !== 0) {
     if (r2Disabled(dep.stdout + dep.stderr))
       console.error("\nR2 isn't enabled on this account yet. Open dash.cloudflare.com > R2 > Purchase R2 (it's $0 on the free tier, Cloudflare asks for a card), then run `npm run setup` again.");
+    const hint = deployQuestion(dep.stdout + dep.stderr);
+    if (hint) console.error(`\n${hint}`);
     process.exit(1);
   }
   const url = (dep.stdout.match(/https:\/\/[^\s]+\.workers\.dev/) ?? [])[0];
@@ -86,7 +97,7 @@ async function main() {
   if (generated) console.log(`\nGenerated admin password: \x1b[1m${generated}\x1b[0m  (save it in your password manager now)`);
   console.log(`\n\x1b[32mDone.\x1b[0m Open ${url ?? "your workers.dev URL"} and sign in with your admin password.`);
   console.log("Next: Connections > Bluesky takes 2 minutes. Guides: https://docs.social0.app/self-host");
-  console.log("Update later with: git pull && npm install && npm run deploy");
+  console.log("Update later with: git pull --autostash && npm install && npm run deploy");
 }
 
 main().catch((e) => {

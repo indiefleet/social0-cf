@@ -8,8 +8,8 @@ import { Hono, type Context } from "hono";
 import type { Env } from "../env";
 import { verifyApiKey } from "../lib/auth";
 import { checkUpload, putStream, signUploadKey, verifyUploadKey } from "../lib/media";
-import { createPost, deletePost, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
-import { deliveriesFor, getMediaRows, getPostRow, getSetting, listAccountRows, mediaDTO, postDTOs, type PostRow } from "../lib/store";
+import { armMissing, createPost, deletePosts, disconnectAccount, InputError, listPosts, publishExisting, updatePost } from "../lib/posts";
+import { deliveriesFor, getMediaRows, getPostRow, getSetting, listAccountRows, mediaDTO, postDTOs, selectIn, type PostRow } from "../lib/store";
 import { newId, sha256 } from "../lib/crypto";
 import { PLATFORM_ORDER, getPlatform } from "../platforms";
 import type { CreatePost, DeliveryDTO, PostDTO } from "../shared/api";
@@ -57,16 +57,56 @@ const PENDING = "pending";
 /** A claim whose request never finished (isolate died) stops blocking retries after this long. */
 const PENDING_TTL_MS = 5 * 60_000;
 
+/** JSON with object keys sorted at every depth, so key order doesn't make two requests differ. */
+function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, canonical(x)]));
+}
+
+async function bodyFingerprint(c: C): Promise<string> {
+  const text = await c.req.text();
+  try {
+    return await sha256(JSON.stringify(canonical(JSON.parse(text))));
+  } catch {
+    return sha256(text);
+  }
+}
+
+/** A replayed publish that has since failed says so, as Social0 does. It is never run again: accounts that got the post would get it twice. */
+async function noteFailedJob(c: C, status: number, body: unknown): Promise<unknown> {
+  const id = (body as { tracking_id?: unknown } | null)?.tracking_id;
+  if (status !== 202 || typeof id !== "string") return body;
+  const post = await getPostRow(c.env, id);
+  if (post?.status !== "failed" && post?.status !== "partial") return body;
+  return {
+    ...(body as object),
+    job_status: post.status,
+    message:
+      `This is the stored response for this Idempotency-Key: nothing was sent again. The publish has since ${post.status === "partial" ? "partly " : ""}failed. ` +
+      `See GET /v1/jobs/${id} for the accounts that failed. To send it again to those only, POST /v1/posts/${id}/publish with a new Idempotency-Key.`,
+  };
+}
+
 /**
  * Replays the first successful response for a repeated Idempotency-Key, so a retried
  * agent call never posts twice. The key is claimed before the work runs, so two
- * concurrent requests with one key cannot both publish: the second gets 409.
+ * concurrent requests with one key cannot both publish: the second gets 409. A key that
+ * comes back with another body is refused: replaying would report a post that was never made.
+ *
+ * `run` hands `savePost` to createPost, which records the post's id in the transaction that saves
+ * the post: if anything fails after that, a retry answers with `respond` for that post.
  */
-async function idempotent(c: C, run: () => Promise<Response>): Promise<Response> {
+async function idempotent(
+  c: C,
+  run: (savePost?: (postId: string) => D1PreparedStatement) => Promise<Response>,
+  respond?: (p: PostDTO) => Response,
+): Promise<Response> {
   const raw = c.req.header("idempotency-key");
   if (!raw) return run();
   if (raw.length > 255) return apiError("validation_error", "Idempotency-Key must be at most 255 characters.");
   const db = c.env.DB;
+  const fingerprint = await bodyFingerprint(c);
   const k = await sha256(`${c.req.method} ${new URL(c.req.url).pathname} ${raw}`);
   const now = Date.now();
   await db
@@ -78,14 +118,29 @@ async function idempotent(c: C, run: () => Promise<Response>): Promise<Response>
     const hit = await db.prepare("SELECT response FROM idempotency WHERE key = ?").bind(k).first<{ response: string }>();
     if (!hit || hit.response === PENDING)
       return apiError("idempotency_conflict", "A request with this Idempotency-Key is still running. Retry in a few seconds.", 409);
-    const { status, body } = JSON.parse(hit.response) as { status: number; body: unknown };
-    return Response.json(body, { status, headers: { "idempotent-replayed": "true" } });
+    const { status, body, postId, fingerprint: first } = JSON.parse(hit.response) as { status: number; body: unknown; postId?: string; fingerprint?: string };
+    if (first && first !== fingerprint)
+      return apiError("idempotency_key_reused", "This Idempotency-Key was already used with a different request body. Use a new key for a new request.", 422);
+    // A draft or scheduled post that was deleted since: answering with it would report a post that doesn't exist.
+    const ids = body as { id?: string; post_id?: string } | undefined;
+    const madeId = postId ?? (status === 201 ? (ids?.post_id ?? ids?.id) : undefined);
+    const made = madeId ? await one(c, madeId) : null;
+    if (madeId && !made) {
+      await db.prepare("DELETE FROM idempotency WHERE key = ? AND response = ?").bind(k, hit.response).run();
+      return idempotent(c, run, respond);
+    }
+    if (postId && made && respond) {
+      await armMissing(c.env, made);
+      const res = respond(made);
+      return Response.json(await noteFailedJob(c, res.status, await res.json()), { status: res.status, headers: { "idempotent-replayed": "true" } });
+    }
+    return Response.json(await noteFailedJob(c, status, body), { status, headers: { "idempotent-replayed": "true" } });
   }
 
   const release = () => db.prepare("DELETE FROM idempotency WHERE key = ? AND response = ?").bind(k, PENDING).run();
   let res: Response;
   try {
-    res = await run();
+    res = await run((postId) => db.prepare("UPDATE idempotency SET response = ? WHERE key = ?").bind(JSON.stringify({ postId, fingerprint }), k));
   } catch (e) {
     await release();
     throw e;
@@ -95,10 +150,15 @@ async function idempotent(c: C, run: () => Promise<Response>): Promise<Response>
     return res;
   }
   const body = await res.clone().json();
-  await db.batch([
-    db.prepare("DELETE FROM idempotency WHERE created_at < ?").bind(now - DAY_MS),
-    db.prepare("UPDATE idempotency SET response = ?, created_at = ? WHERE key = ?").bind(JSON.stringify({ status: res.status, body }), now, k),
-  ]);
+  try {
+    await db.batch([
+      db.prepare("DELETE FROM idempotency WHERE created_at < ?").bind(now - DAY_MS),
+      db.prepare("UPDATE idempotency SET response = ?, created_at = ? WHERE key = ?").bind(JSON.stringify({ status: res.status, body, fingerprint }), now, k),
+    ]);
+  } catch (e) {
+    // The post is made: an error here would make the client send it again.
+    console.error("Couldn't store the response for an Idempotency-Key", e);
+  }
   return res;
 }
 
@@ -231,14 +291,96 @@ type V1Body = {
 async function readBody(c: C): Promise<V1Body> {
   const b = await c.req.json<unknown>();
   if (!b || typeof b !== "object" || Array.isArray(b)) throw new InputError("Body must be a JSON object.");
-  return b as V1Body;
+  // Social0's API documents `accounts` as another name for `platforms`.
+  const { accounts, ...body } = b as V1Body & { accounts?: unknown };
+  return { ...body, platforms: body.platforms ?? accounts };
 }
 
-function platformOptions(v: unknown): Record<string, unknown> {
+type Options = Record<string, unknown>;
+const TIKTOK_PRIVACY: Record<string, string> = {
+  PUBLIC: "PUBLIC_TO_EVERYONE",
+  EVERYONE: "PUBLIC_TO_EVERYONE",
+  FRIENDS: "MUTUAL_FOLLOW_FRIENDS",
+  FOLLOWERS: "FOLLOWER_OF_CREATOR",
+  PRIVATE: "SELF_ONLY",
+  ONLY_ME: "SELF_ONLY",
+};
+const tiktokPrivacyName = (v: unknown) => (typeof v === "string" ? (TIKTOK_PRIVACY[v.trim().toUpperCase()] ?? v.trim()) : v);
+const names = (v: unknown) => (typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : v);
+const not = (v: unknown) => (typeof v === "boolean" ? !v : undefined);
+
+/** Social0's documented option names -> the ones the publishers here read, each with an optional conversion. */
+const OPTION_NAMES: Record<string, Record<string, [name: string, convert?: (v: unknown) => unknown]>> = {
+  tiktok: {
+    privacy: ["privacy", tiktokPrivacyName],
+    privacyLevel: ["privacy", tiktokPrivacyName],
+    privacy_level: ["privacy", tiktokPrivacyName],
+    video_title: ["title"],
+    videoTitle: ["title"],
+    disable_comment: ["disableComment"],
+    disable_duet: ["disableDuet"],
+    disable_stitch: ["disableStitch"],
+    allow_comments: ["disableComment", not],
+    allowComments: ["disableComment", not],
+    allow_duet: ["disableDuet", not],
+    allowDuet: ["disableDuet", not],
+    allow_stitch: ["disableStitch", not],
+    allowStitch: ["disableStitch", not],
+  },
+  instagram: {
+    cover_image_url: ["coverImageUrl"],
+    cover_url: ["coverImageUrl"],
+    coverUrl: ["coverImageUrl"],
+    trial_reel: ["isTrialReel"],
+    trialReel: ["isTrialReel"],
+    first_comment: ["firstComment"],
+    collaborators: ["collaborators", names],
+  },
+};
+
+const X_LABELS = ["madeWithAi", "made_with_ai", "is_ai_generated", "ai_generated", "paidPartnership", "paid_partnership"];
+const TIKTOK_LABELS = [
+  ...["mark_ai_generated", "markAiGenerated", "is_ai_generated", "isAiGenerated"],
+  ...["brand_organic", "brandOrganic", "your_brand", "yourBrand", "brand_content", "brandContent", "paid_partnership", "paidPartnership"],
+  ...["brand_content_toggle", "brandContentToggle", "commercial_disclosure", "commercialDisclosure", "disclose_commercial_content"],
+];
+
+/** Options that decide what gets published and that this edition can't do: ignoring them would post something else. */
+function unsupportedOption(platform: string, o: Options): string | null {
+  for (const k of ["content", "caption", "media", "media_ids", "mediaIds", "accounts"])
+    if (o[k] !== undefined) return `platform_options.${platform}.${k} isn't supported here: a post goes out with the same text and media everywhere. Create one post per version instead.`;
+  if (platform === "tiktok" && (o.draft === true || o.post_as_draft === true || o.postAsDraft === true))
+    return "Sending a video to TikTok as a draft isn't supported here.";
+  // Labels and limits a reader relies on: an ad or AI label must not go missing without a word.
+  const labels = platform === "x" ? X_LABELS : platform === "tiktok" ? TIKTOK_LABELS : [];
+  const label = labels.find((k) => o[k] === true);
+  if (label) return `platform_options.${platform}.${label} isn't supported here, and the post would go out without that label. Post it from ${platform === "x" ? "X" : "TikTok"} instead.`;
+  const replies = o.reply_settings ?? o.replySettings ?? o.who_can_reply;
+  if (platform === "x" && replies !== undefined && replies !== "everyone") return "Limiting who can reply on X isn't supported here.";
+  if (platform === "instagram" && (o.story === true || o.is_story === true || o.isStory === true)) return "Instagram stories aren't supported here.";
+  return null;
+}
+
+function platformOptions(v: unknown): Options {
   if (v === undefined || v === null) return {};
   if (typeof v !== "object" || Array.isArray(v)) throw new InputError("platform_options must be an object.");
-  const opts: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(v)) opts[fromV1Platform(k)] = val;
+  const opts: Options = {};
+  for (const [k, val] of Object.entries(v)) {
+    const platform = fromV1Platform(k);
+    if (!val || typeof val !== "object" || Array.isArray(val)) {
+      opts[platform] = val;
+      continue;
+    }
+    const refused = unsupportedOption(platform, val as Options);
+    if (refused) throw new InputError(refused);
+    const out: Options = {};
+    for (const [name, value] of Object.entries(val)) {
+      const known = Object.hasOwn(OPTION_NAMES, platform) && Object.hasOwn(OPTION_NAMES[platform], name) ? OPTION_NAMES[platform][name] : null;
+      const converted = known?.[1] ? known[1](value) : value;
+      if (converted !== undefined) out[known?.[0] ?? name] = converted;
+    }
+    opts[platform] = out;
+  }
   return opts;
 }
 
@@ -293,11 +435,11 @@ v1.get("/posts", async (c) => {
   return c.json({ data, pagination: { page, limit, total, total_pages: Math.ceil(total / limit) } });
 });
 
+const drafted = (c: C, p: PostDTO) => c.json(detail(p), 201);
+const scheduled = (c: C, p: PostDTO) => c.json({ post_id: p.id, scheduled_at: iso(p.scheduledAt), status: "scheduled" }, 201);
+
 v1.post("/posts", (c) =>
-  idempotent(c, async () => {
-    const p = await createPost(c.env, await toCreate(c, await readBody(c), null, true), origin(c));
-    return c.json(detail(p), 201);
-  }),
+  idempotent(c, async (save) => drafted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, true), origin(c), save)), (p) => drafted(c, p)),
 );
 
 v1.get("/posts/:id", async (c) => {
@@ -307,7 +449,8 @@ v1.get("/posts/:id", async (c) => {
 
 v1.patch("/posts/:id", async (c) => {
   const id = c.req.param("id");
-  if (!(await getPostRow(c.env, id))) return notFound("Post");
+  const post = await getPostRow(c.env, id);
+  if (!post) return notFound("Post");
   const b = await readBody(c);
   const patch: Partial<CreatePost> = {};
   if (b.content !== undefined) {
@@ -318,11 +461,26 @@ v1.patch("/posts/:id", async (c) => {
   if (media) patch.mediaIds = media.map((m) => m.toLowerCase());
   const platforms = stringArray(b.platforms, "platforms");
   if (platforms) patch.accountIds = await resolveAccounts(c, platforms);
-  if (b.platform_options !== undefined) patch.options = platformOptions(b.platform_options);
-  return c.json(detail(await updatePost(c.env, id, patch, origin(c))));
+  if (b.platform_options !== undefined) {
+    // Added to what is set, as on Social0: a new title must not reset the privacy.
+    const old = JSON.parse(post.options || "{}") as Options;
+    // Posts saved by an older version hold the privacy under its other name, which is read first.
+    const tiktok = old.tiktok as Options | undefined;
+    if (tiktok?.privacyLevel) old.tiktok = { ...tiktok, privacy: tiktok.privacyLevel, privacyLevel: undefined };
+    const added = Object.entries(platformOptions(b.platform_options)).map(([p, o]) => [p, { ...(old[p] as object | undefined), ...(o as object | undefined) }]);
+    patch.options = { ...old, ...Object.fromEntries(added) };
+  }
+  return c.json(detail(await updatePost(c.env, id, { ...patch, updatedAt: post.updated_at }, origin(c))));
 });
 
-v1.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : notFound("Post")));
+/** Social0's rule, which the CLI and MCP state: a post that is live or going out is not deleted through the API. */
+const NOT_DELETABLE = "Only draft, scheduled or failed posts can be deleted. Posts that are live or publishing can only be removed from the dashboard.";
+
+v1.delete("/posts/:id", async (c) => {
+  const id = c.req.param("id");
+  if ((await deletePosts(c.env, [id], { unpublishedOnly: true })).length) return c.body(null, 204);
+  return (await getPostRow(c.env, id)) ? apiError("validation_error", NOT_DELETABLE) : notFound("Post");
+});
 
 /** Events in the shape `social0 post events` prints: phase, platform, message per step. */
 v1.get("/posts/:id/events", async (c) => {
@@ -377,16 +535,19 @@ v1.post("/posts/:id/schedule", async (c) => {
 });
 
 v1.post("/posts/publish", (c) =>
-  idempotent(c, async () => accepted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, false), origin(c)))),
+  idempotent(c, async (save) => accepted(c, await createPost(c.env, await toCreate(c, await readBody(c), null, false), origin(c), save)), (p) => accepted(c, p)),
 );
 
 v1.post("/posts/schedule", (c) =>
-  idempotent(c, async () => {
-    const b = await readBody(c);
-    const at = await parseWhen(c, b);
-    const p = await createPost(c.env, await toCreate(c, b, at, false), origin(c));
-    return c.json({ post_id: p.id, scheduled_at: iso(p.scheduledAt), status: "scheduled" }, 201);
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const b = await readBody(c);
+      const at = await parseWhen(c, b);
+      return scheduled(c, await createPost(c.env, await toCreate(c, b, at, false), origin(c), save));
+    },
+    (p) => scheduled(c, p),
+  ),
 );
 
 /** Same shape as Social0: ids deleted, and the ones that could not be with why. */
@@ -395,17 +556,15 @@ v1.post("/posts/bulk-delete", async (c) => {
   const ids = stringArray((b as { ids?: unknown }).ids, "ids") ?? [];
   if (!ids.length) throw new InputError("ids must list at least one post id.");
   if (ids.length > 100) throw new InputError("Delete at most 100 posts per call.");
-  const deleted: string[] = [];
-  const failed: { id: string; error: string }[] = [];
-  for (const id of new Set(ids)) {
-    if (await deletePost(c.env, id)) deleted.push(id);
-    else failed.push({ id, error: "Post not found." });
-  }
-  return c.json({ deleted, failed });
+  const unique = [...new Set(ids)];
+  const deleted = await deletePosts(c.env, unique, { unpublishedOnly: true });
+  const left = unique.filter((id) => !deleted.includes(id));
+  const kept = new Set((await selectIn<{ id: string }>(c.env, (q) => `SELECT id FROM posts WHERE id IN (${q})`, left)).map((r) => r.id));
+  return c.json({ deleted, failed: left.map((id) => ({ id, error: kept.has(id) ? NOT_DELETABLE : "Post not found." })) });
 });
 
 /** A new post with the same content and the accounts that are still connected. */
-async function copyOf(c: C, src: PostRow, publish: boolean) {
+async function copyOf(c: C, src: PostRow, publish: boolean, save?: (postId: string) => D1PreparedStatement) {
   const connected = new Set((await listAccountRows(c.env)).map((r) => r.id));
   const dels = await deliveriesFor(c.env, [src.id]);
   return createPost(
@@ -419,21 +578,30 @@ async function copyOf(c: C, src: PostRow, publish: boolean) {
       draft: !publish,
     },
     origin(c),
+    save,
   );
 }
 
 v1.post("/posts/:id/duplicate", (c) =>
-  idempotent(c, async () => {
-    const src = await getPostRow(c.env, c.req.param("id"));
-    return src ? c.json(detail(await copyOf(c, src, false)), 201) : notFound("Post");
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const src = await getPostRow(c.env, c.req.param("id"));
+      return src ? drafted(c, await copyOf(c, src, false, save)) : notFound("Post");
+    },
+    (p) => drafted(c, p),
+  ),
 );
 
 v1.post("/posts/:id/post-again", (c) =>
-  idempotent(c, async () => {
-    const src = await getPostRow(c.env, c.req.param("id"));
-    return src ? accepted(c, await copyOf(c, src, true)) : notFound("Post");
-  }),
+  idempotent(
+    c,
+    async (save) => {
+      const src = await getPostRow(c.env, c.req.param("id"));
+      return src ? accepted(c, await copyOf(c, src, true, save)) : notFound("Post");
+    },
+    (p) => accepted(c, p),
+  ),
 );
 
 const notHere = () => apiError("not_available", "Auto-plug and auto-repost are hosted Social0 features (social0.app).", 501);
@@ -534,7 +702,8 @@ v1.get("/media/:id", async (c) => {
   return c.json({ id: dto.id, filename: dto.filename, content_type: dto.mime, size_bytes: dto.size, url: dto.url });
 });
 
-v1.notFound(() => apiError("not_available", "This endpoint isn't part of Social0 for Cloudflare. Analytics, inbox, webhooks and teams are hosted-only (social0.app).", 404));
+// A route, not notFound(): Hono only uses the root app's notFound, so these fell through to the dashboard.
+v1.all("*", () => apiError("not_available", "This endpoint isn't part of Social0 for Cloudflare. Analytics, inbox, webhooks and teams are hosted-only (social0.app).", 404));
 
 v1.onError((e) => {
   if (e instanceof InputError) return apiError("validation_error", e.message);

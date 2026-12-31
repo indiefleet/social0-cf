@@ -4,6 +4,8 @@ import { Hono } from "hono";
 vi.mock("../src/scheduler/delivery", () => ({
   scheduleDelivery: vi.fn(async () => {}),
   cancelDelivery: vi.fn(async () => {}),
+  deliveryStub: () => ({ ensureArmed: async () => false }),
+  SENT_NOTE: " (sent)",
 }));
 
 import { api, headerFilename } from "../src/routes/api";
@@ -47,6 +49,20 @@ describe("dashboard posts", () => {
     expect(edited.status).toBe(200);
     expect(edited.body).toMatchObject({ text: "edited", status: "scheduled", scheduledAt: at });
     expect(edited.body.deliveries.map((d) => d.accountId)).toEqual([acct]);
+  });
+
+  it("never cuts what was sent", async () => {
+    const acct = (await upsertAccounts(env, "facebook", Array.from({ length: 60 }, (_, i) => ({ platformUserId: `p${i}`, username: null, displayName: "Page", avatarUrl: null, tokens: { accessToken: "t" } })))).map((a) => a.id);
+    const post = (await call<PostDTO>("POST", "/posts", { text: "a".repeat(20_000), accountIds: acct, scheduledAt: Date.now() + 86_400_000 })).body;
+    expect(post.text).toHaveLength(20_000);
+    expect(post.deliveries).toHaveLength(60);
+  });
+
+  it("lists more than 200 posts when asked", async () => {
+    const acct = await bluesky();
+    for (let i = 0; i < 205; i++) await call("POST", "/posts", { text: `p${i}`, accountIds: [acct], scheduledAt: Date.now() + 86_400_000 + i });
+    expect((await call<PostDTO[]>("GET", "/posts?status=scheduled")).body).toHaveLength(200);
+    expect((await call<PostDTO[]>("GET", "/posts?status=scheduled&limit=400")).body).toHaveLength(205);
   });
 
   it("rejects malformed bodies with 400, not 500", async () => {

@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { DecryptError } from "../lib/crypto";
+import { decryptJson, DecryptError, encryptJson } from "../lib/crypto";
 import { mediaRefs } from "../lib/media";
 import {
   addEvent,
@@ -113,7 +113,14 @@ export class Delivery extends DurableObject<Env> {
 
   /** Refresh an account's tokens, one caller at a time (rotating refresh tokens work only once). */
   async refreshAccount(accountId: string): Promise<RefreshOutcome> {
-    return this.ctx.blockConcurrencyWhile(() => refreshAccountTokens(this.env, accountId));
+    const s = this.ctx.storage;
+    return this.ctx.blockConcurrencyWhile(() =>
+      refreshAccountTokens(this.env, accountId, {
+        load: () => s.get<string>("tokens"),
+        save: (sealed) => s.put("tokens", sealed),
+        clear: async () => void (await s.delete("tokens")),
+      }),
+    );
   }
 
   private async afterFailedStep(id: string, e: unknown): Promise<number | null> {
@@ -170,13 +177,39 @@ const expiresSoon = (t: Tokens) => expiresWithin(t, REFRESH_MARGIN_MS);
 const refreshDue = (p: Platform, t: Tokens) => expiresWithin(t, Math.max(p.refreshAheadMs ?? 0, REFRESH_MARGIN_MS));
 
 /**
+ * New tokens, encrypted, in the account object's own storage until D1 has them. A refresh token of X
+ * works once: with only the used one left in D1, every later post failed until the account was reconnected.
+ */
+export type SpareTokens = { load(): Promise<string | undefined>; save(sealed: string): Promise<void>; clear(): Promise<void> };
+const NO_SPARE: SpareTokens = { load: async () => undefined, save: async () => {}, clear: async () => {} };
+
+/**
  * Refresh an account's tokens if they are about to expire, and save them. Runs inside the
  * account's Durable Object, so concurrent deliveries for one account refresh once: the
  * second caller finds the fresh tokens already saved.
  */
-export async function refreshAccountTokens(env: Env, accountId: string): Promise<RefreshOutcome> {
+export async function refreshAccountTokens(env: Env, accountId: string, spare: SpareTokens = NO_SPARE): Promise<RefreshOutcome> {
   const account = await getAccount(env, accountId);
-  if (!account) return { ok: false, message: "This account was disconnected.", retryable: false, reconnect: false };
+  if (!account) {
+    await spare.clear();
+    return { ok: false, message: "This account was disconnected.", retryable: false, reconnect: false };
+  }
+  let inD1 = account.tokens.accessToken;
+  const sealed = await spare.load();
+  if (sealed) {
+    const kept = await decryptJson<{ replaces: string; tokens: Tokens }>(env.ENCRYPTION_KEY, sealed).catch(() => null);
+    // Only while D1 still has the tokens they replace: reconnecting the account makes them old.
+    if (kept?.replaces === inD1) {
+      account.tokens = kept.tokens;
+      try {
+        await saveAccountTokens(env, account.id, kept.tokens);
+        inD1 = kept.tokens.accessToken;
+        await spare.clear();
+      } catch {
+        // D1 is still not writable: the copy stays.
+      }
+    } else await spare.clear();
+  }
   const platform = getPlatform(account.platform);
   if (!platform?.refresh || !refreshDue(platform, account.tokens)) return { ok: true, tokens: account.tokens };
   let tokens: Tokens;
@@ -197,7 +230,13 @@ export async function refreshAccountTokens(env: Env, accountId: string): Promise
     return { ok: false, message, retryable, reconnect };
   }
   try {
+    await spare.save(await encryptJson(env.ENCRYPTION_KEY, { replaces: inD1, tokens }));
+  } catch (e) {
+    console.error(`Couldn't keep a copy of the refreshed ${platform.name} tokens: ${msg(e)}`);
+  }
+  try {
     await saveAccountTokens(env, account.id, tokens);
+    await spare.clear();
   } catch (e) {
     // The old refresh token may already be spent: still publish with the new tokens rather than lose this post too.
     console.error(`Couldn't save refreshed ${platform.name} tokens for account ${account.id}: ${msg(e)}`);
@@ -219,6 +258,8 @@ export async function runDelivery(env: Env, deliveryId: string, steps = 1, journ
 
   let outcome = await journal.load();
   if (!outcome) {
+    // Rescheduled for later while this alarm was already on its way.
+    if (d.status === "pending" && d.run_at && d.run_at > Date.now() + 1000) return d.run_at - Date.now();
     if (d.status === "pending") {
       // Claim it. No row changed means it was deleted, edited or re-armed since we read it.
       const claimed = await env.DB.prepare("UPDATE deliveries SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'")
@@ -260,7 +301,7 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow, journal: StepJou
     platform = getPlatform(d.platform);
     if (!platform) throw new PlatformError(`Unknown platform ${d.platform}`);
     account = await getAccount(env, d.account_id);
-    if (!account) throw new PlatformError("This account was disconnected.");
+    if (!account) throw new PlatformError(`This account was disconnected.${d.status === "running" && !sentNote(d.state) ? SENT_NOTE : ""}`);
     app = (await getAppCreds(env, d.platform)) ?? {};
 
     if (platform.refresh && refreshDue(platform, account.tokens)) {
@@ -277,7 +318,7 @@ async function attempt(env: Env, d: DeliveryRow, post: PostRow, journal: StepJou
     // The saved login can't be decrypted (ENCRYPTION_KEY changed or lost): retrying can't help.
     if (e instanceof DecryptError)
       return { kind: "error", message: "Can't read this account's saved login (was ENCRYPTION_KEY changed?). Reconnect the account.", retryable: false, reconnect: true };
-    if (e instanceof PlatformError) return { kind: "error", message: e.message, retryable: e.retryable, reconnect: e.reconnect, keepState: true };
+    if (e instanceof PlatformError) return { kind: "error", message: `${e.message}${sentNote(d.state)}`, retryable: e.retryable, reconnect: e.reconnect, keepState: true };
     throw e;
   }
 
@@ -318,12 +359,13 @@ async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOu
         status: "published",
         platform_post_id: result.platformPostId,
         url: result.url,
-        error: null,
+        error: result.warning ?? null,
         state: "{}",
         published_at: at,
       });
       await refreshPostStatus(env, d.post_id);
       await addEvent(env, d.post_id, "published", `${d.platform}: ${result.url ?? result.platformPostId}`, d.id);
+      if (result.warning) await addEvent(env, d.post_id, "warning", `${d.platform}: ${result.warning}`, d.id);
       return null;
     case "wait":
       await finish({ state: JSON.stringify(result.state) });
@@ -344,12 +386,18 @@ async function record(env: Env, d: DeliveryRow, { result, attempts, at }: StepOu
   }
 }
 
+/** Its saved state shows the platform already has the post: a video being processed, or a post awaiting confirmation. */
+const SENT_STATES = ['"phase":"status"', '"pub":', '"rkey":'];
+export const SENT_NOTE = " It may have been published: check your profile before retrying, so it isn't posted twice.";
+const sentNote = (state: string) => (SENT_STATES.some((s) => state.includes(s)) ? SENT_NOTE : "");
+
 /** Give up on a delivery that couldn't run at all, so its post doesn't wait forever. */
 export async function abandonDelivery(env: Env, deliveryId: string, message: string): Promise<void> {
   const d = await env.DB.prepare(
-    "UPDATE deliveries SET status = 'failed', error = ?, state = '{}', updated_at = ? WHERE id = ? AND status IN ('pending', 'running') RETURNING post_id, platform",
+    `UPDATE deliveries SET status = 'failed', error = ? || CASE WHEN ${SENT_STATES.map(() => "instr(state, ?) > 0").join(" OR ")} THEN ? ELSE '' END, state = '{}', updated_at = ?
+     WHERE id = ? AND status IN ('pending', 'running') RETURNING post_id, platform`,
   )
-    .bind(message, Date.now(), deliveryId)
+    .bind(message, ...SENT_STATES, SENT_NOTE, Date.now(), deliveryId)
     .first<{ post_id: string; platform: string }>();
   if (!d) return;
   await refreshPostStatus(env, d.post_id);

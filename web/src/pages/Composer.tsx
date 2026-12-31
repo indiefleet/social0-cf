@@ -5,7 +5,7 @@ import type { CreatePost, MediaDTO, PostDTO } from "../../../src/shared/api";
 import { api, uploadMedia } from "../lib/api";
 import { fromLocalInput, toLocalInput, useApp } from "../lib/app";
 import { fitImage, fmtMB } from "../lib/image";
-import { countChars, countFor, imageByteCap, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
+import { countChars, countFor, imageByteCap, imageTypesFor, UPLOAD_VIDEO_TYPES } from "../../../src/shared/limits";
 import { AccountAvatar } from "../components/PlatformIcon";
 import { ErrorBox, Field, PageHeader, Spinner, button, card, cx, inputCls, useToast } from "../components/ui";
 
@@ -23,26 +23,60 @@ type Item = { key: string; name: string; mime: string; preview: string; progress
 const VIDEO_TYPES: readonly string[] = UPLOAD_VIDEO_TYPES;
 const revoke = (i: Item) => { if (i.preview.startsWith("blob:")) URL.revokeObjectURL(i.preview); };
 
-export default function Composer() {
+/** What was being written when the session ended, so signing in again brings it back. */
+type Unsaved = {
+  newId: string;
+  text: string; picked: string[]; items: Item[]; privacy: string; options: Record<string, unknown>;
+  mode: "now" | "schedule"; when: string; opened: { updatedAt: number; when?: string; scheduledAt?: number } | null;
+};
+const unsavedKey = (editId: string | null) => `s0:unsaved:${editId ?? "new"}`;
+function takeUnsaved(editId: string | null): Unsaved | null {
+  const raw = sessionStorage.getItem(unsavedKey(editId));
+  sessionStorage.removeItem(unsavedKey(editId));
+  try { return raw ? JSON.parse(raw) : null; } catch { return null; }
+}
+
+/** One composer per post: "New post" clicked while editing kept the old text and its hidden options. */
+export default function ComposerPage() {
+  const editId = useSearchParams()[0].get("edit");
+  return <Composer key={editId ?? "new"} editId={editId} />;
+}
+
+function Composer({ editId }: { editId: string | null }) {
   const { boot, reload } = useApp();
   const toast = useToast();
   const nav = useNavigate();
-  const editId = useSearchParams()[0].get("edit");
   const tz = boot.timezone;
 
   const [text, setText] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [items, setItems] = useState<Item[]>([]);
   const [privacy, setPrivacy] = useState("SELF_ONLY");
+  /** Options set through the API (first comment, link, ...): not shown here, but an edit must not drop them. */
+  const [options, setOptions] = useState<Record<string, unknown>>({});
   const [mode, setMode] = useState<"now" | "schedule">("schedule");
   const [when, setWhen] = useState(() => toLocalInput(Date.now() + 3600_000 - (Date.now() % 60_000), tz));
+  /** The post as it was opened: its version, and its exact time (the field can't tell the two 01:30s of a clock change apart). */
+  const [opened, setOpened] = useState<{ updatedAt: number; when?: string; scheduledAt?: number } | null>(null);
   const [loading, setLoading] = useState(!!editId);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [formErr, setFormErr] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  /** The new post's id: pressing the button again after a lost answer must not post twice. */
+  const newId = useRef(crypto.randomUUID() as string);
+  const restored = useRef(false);
   useEffect(() => {
+    if (restored.current) return;
+    const u = takeUnsaved(editId);
+    if (u) {
+      restored.current = true;
+      newId.current = u.newId;
+      setText(u.text); setPicked(new Set(u.picked)); setItems(u.items); setPrivacy(u.privacy); setOptions(u.options);
+      setMode(u.mode); setWhen(u.when); setOpened(u.opened); setLoading(false);
+      return;
+    }
     if (!editId) return;
     api<PostDTO>("GET", `/api/posts/${editId}`)
       .then((p) => {
@@ -50,15 +84,28 @@ export default function Composer() {
         // Deliveries can point at an account disconnected since; it can't be shown or unpicked, so drop it.
         setPicked(new Set(p.deliveries.map((d) => d.accountId).filter((id) => boot.accounts.some((a) => a.id === id))));
         setItems(p.media.map((m) => ({ key: m.id, name: m.filename, mime: m.mime, preview: m.url, progress: 100, media: m })));
-        const tt = (p.options.tiktok as { privacy?: string } | undefined)?.privacy;
-        if (tt) setPrivacy(tt);
-        if (p.scheduledAt) setWhen(toLocalInput(p.scheduledAt, tz));
+        setOptions(p.options);
+        const tt = p.options.tiktok as { privacy?: string; privacyLevel?: string } | undefined;
+        if (tt?.privacyLevel || tt?.privacy) setPrivacy((tt.privacyLevel ?? tt.privacy)!);
+        const at = p.scheduledAt ? { when: toLocalInput(p.scheduledAt, tz), scheduledAt: p.scheduledAt } : {};
+        if (at.when) setWhen(at.when);
+        setOpened({ updatedAt: p.updatedAt, ...at });
       })
       .catch((e) => setLoadErr(e.message))
       .finally(() => setLoading(false));
     // boot.accounts is only read to filter the loaded post once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editId, tz]);
+
+  const unsaved = useRef<Unsaved | null>(null);
+  unsaved.current = loading
+    ? null
+    : { newId: newId.current, text, picked: [...picked], items: items.filter((i) => i.media).map((i) => ({ ...i, preview: i.media!.url })), privacy, options, mode, when, opened };
+  useEffect(() => {
+    const keep = () => { if (unsaved.current) sessionStorage.setItem(unsavedKey(editId), JSON.stringify(unsaved.current)); };
+    window.addEventListener("s0:unauthed", keep);
+    return () => window.removeEventListener("s0:unauthed", keep);
+  }, [editId]);
 
   // Free the blob: previews when the composer goes away.
   const itemsRef = useRef(items);
@@ -85,20 +132,22 @@ export default function Composer() {
     warnings.push(`Some images are too large for ${tooBig.map((p) => p.name).join(", ")}. Remove and re-add them with these accounts selected to compress them.`);
   const over = selPlatforms.filter((p) => countFor(p.id, text) > p.limits.maxChars);
 
+  const removed = useRef(new Set<string>());
   async function addFiles(files: FileList | null) {
     if (!files) return;
-    for (const file of Array.from(files)) {
-      const key = crypto.randomUUID();
-      const base: Item = { key, name: file.name, mime: file.type, preview: URL.createObjectURL(file), progress: 0 };
+    // All of them are listed first: with one listed at a time, removing it let the post go without the rest.
+    const added = Array.from(files).map((file) => ({ file, item: { key: crypto.randomUUID(), name: file.name, mime: file.type, preview: URL.createObjectURL(file), progress: 0 } as Item }));
+    setItems((cur) => [...cur, ...added.map((a) => a.item)]);
+    for (const { file, item: { key } } of added) {
+      if (removed.current.has(key)) continue;
       const patch = (p: Partial<Item>) => setItems((cur) => cur.map((i) => (i.key === key ? { ...i, ...p } : i)));
-      setItems((cur) => [...cur, base]);
       try {
         let blob: Blob = file, name = file.name;
         if (file.type.startsWith("video/")) {
           if (!VIDEO_TYPES.includes(file.type)) throw new Error(`${file.name} is not MP4, MOV or WebM. Convert it first.`);
           if (file.size > VIDEO_CAP) throw new Error(`${file.name} is ${fmtMB(file.size)}. Videos can be at most 100 MB.`);
         } else if (file.type.startsWith("image/")) {
-          ({ blob, name } = await fitImage(file, imageByteCap(selIds, file.type)));
+          ({ blob, name } = await fitImage(file, imageByteCap(selIds, file.type), imageTypesFor(selIds)));
         } else throw new Error(`${file.name} is not an image or video.`);
         patch({ mime: blob.type || file.type, name });
         const m = await uploadMedia(blob, name, (progress) => patch({ progress }));
@@ -114,23 +163,26 @@ export default function Composer() {
     setFormErr(null);
     if (!text.trim() && media.length === 0) return setFormErr("Write something or add media first.");
     if (uploading) return setFormErr("Wait for uploads to finish.");
+    if (items.some((i) => i.error)) return setFormErr("A file couldn't be added. Remove it, or add it again, before you post.");
     if (kind === "publish") {
       if (!picked.size) return setFormErr("Pick at least one account.");
       if (over.length) return setFormErr(`Too long for ${over.map((p) => p.name).join(", ")}.`);
     }
     let scheduledAt: number | null = null;
     if (kind === "publish" && mode === "schedule" || kind === "draft" && mode === "schedule" && when) {
-      scheduledAt = fromLocalInput(when, tz);
+      scheduledAt = opened?.scheduledAt && opened.when === when ? opened.scheduledAt : fromLocalInput(when, tz);
       if (kind === "publish" && !(scheduledAt > Date.now())) return setFormErr("Pick a time in the future.");
     }
     const body: CreatePost = {
       text, mediaIds: media.map((i) => i.media!.id), accountIds: [...picked],
-      options: selPlatforms.some((p) => p.id === "tiktok") ? { tiktok: { privacy } } : {},
+      options: selPlatforms.some((p) => p.id === "tiktok")
+        ? { ...options, tiktok: { ...(options.tiktok as object | undefined), privacyLevel: undefined, privacy } }
+        : options,
       scheduledAt, draft: kind === "draft",
     };
     setBusy(true);
     try {
-      await (editId ? api("PATCH", `/api/posts/${editId}`, body) : api("POST", "/api/posts", body));
+      await (editId ? api("PATCH", `/api/posts/${editId}`, { ...body, updatedAt: opened?.updatedAt }) : api("POST", "/api/posts", { ...body, id: newId.current }));
       await reload();
       toast(kind === "draft" ? "Draft saved." : mode === "now" ? "Publishing now." : "Post scheduled.");
       // A post sent now is "publishing" for a while; it shows on the default tab, not under Published.
@@ -197,7 +249,7 @@ export default function Composer() {
                     <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(i.progress, 4)}%` }} />
                   </div>
                 ) : <p className="mt-1 truncate text-xs text-text-muted">{i.media ? `${i.name} · ${fmtMB(i.media.size)}` : i.name}</p>}
-                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => { revoke(i); setItems((c) => c.filter((x) => x.key !== i.key)); }}
+                <button type="button" aria-label={`Remove ${i.name}`} onClick={() => { removed.current.add(i.key); revoke(i); setItems((c) => c.filter((x) => x.key !== i.key)); }}
                   className="absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-bg-elevated text-text-muted hover:text-text">
                   <X className="size-3" aria-hidden />
                 </button>

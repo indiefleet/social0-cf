@@ -29,9 +29,22 @@ type VideoState = { urn: string; token: string; parts: Part[]; etags: string[]; 
 
 // ---------- pure helpers ----------
 
-/** Characters LinkedIn's "little text" commentary treats as markup; unescaped they truncate the post. */
+const HASHTAG = /(?<=^|[\s("'])#([\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*)/gu;
+
+/**
+ * LinkedIn's "little text": characters it treats as markup are escaped (unescaped they truncate the post),
+ * and hashtags use its hashtag template, because an escaped `\#` is plain text and doesn't link.
+ */
 export function escapeCommentary(text: string): string {
-  return text.replace(/[\\|{}@[\]()<>#*_~]/g, "\\$&");
+  const plain = (s: string) => s.replace(/[\\|{}@[\]()<>#*_~]/g, "\\$&");
+  let out = "";
+  let at = 0;
+  for (const m of text.matchAll(HASHTAG)) {
+    if (/^\p{N}+$/u.test(m[1])) continue; // "#1" is not a hashtag.
+    out += `${plain(text.slice(at, m.index))}{hashtag|\\#|${plain(m[1])}}`;
+    at = m.index + m[0].length;
+  }
+  return out + plain(text.slice(at));
 }
 
 export function mapLinkedInError(status: number, data: Json, what: string): PlatformError {

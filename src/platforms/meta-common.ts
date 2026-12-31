@@ -98,8 +98,8 @@ export type ContainerApi = {
   /** Instagram: Bearer header + JSON. Threads: access_token in a form body. */
   bearer: boolean;
   permalink(id: string): Promise<string | null>;
-  /** Best-effort extras once the post is live (never fails the publish). */
-  afterPublish?(id: string): Promise<unknown>;
+  /** Extras once the post is live. They never fail the publish; returns what went wrong, if anything. */
+  afterPublish?(id: string): Promise<string | undefined>;
 };
 
 export type ContainerPlan = {
@@ -118,17 +118,20 @@ export const PUBLISH_RECHECK_MS = 30_000;
 /** `pub` counts publish requests already sent for the main container `id`. */
 type ContainerState = { phase?: "children" | "main"; ids?: string[]; id?: string; n?: number; pub?: number };
 
-export type ContainerStatus = "ready" | "pending" | { error: string };
+export type ContainerStatus = "ready" | "pending" | { error: string; reconnect?: boolean };
 
 export function readStatus(label: string, field: "status" | "status_code", g: Graph): ContainerStatus {
   if (!g.ok) {
     const f = mapMetaError(g.status, g.data);
-    return f.reconnect || g.status === 404 ? { error: f.message } : "pending";
+    if (f.reconnect) return { error: f.message, reconnect: true };
+    return g.status === 404 ? { error: f.message } : "pending";
   }
   const s = g.data?.[field];
   if (s === "FINISHED" || s === "PUBLISHED") return "ready";
   if (s === "ERROR" || s === "EXPIRED") {
-    const detail = typeof g.data?.error_message === "string" ? g.data.error_message.trim() : "";
+    // Threads explains itself in `error_message`, Instagram in `status`.
+    const raw = field === "status" ? g.data?.error_message : g.data?.status;
+    const detail = typeof raw === "string" ? raw.trim() : "";
     return {
       error:
         s === "EXPIRED"
@@ -154,7 +157,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
   const n = st.n ?? 0;
   const create = (body: Record<string, unknown>) =>
     graph(`${api.base}/${api.userId}/${api.createPath}`, { token: api.token, bearer: api.bearer, body, form: !api.bearer });
-  const status = (id: string) => graph(`${api.base}/${id}?fields=${api.statusField},error_message`, { token: api.token, bearer: api.bearer });
+  const status = (id: string) => graph(`${api.base}/${id}?fields=${api.statusField === "status" ? "status,error_message" : "status_code,status"}`, { token: api.token, bearer: api.bearer });
   const waitOrTimeout = (state: ContainerState): StepResult =>
     n >= MAX_POLLS
       ? { kind: "error", message: `${api.label} media did not become ready in time. Try a smaller file, or try again.`, retryable: false }
@@ -196,7 +199,7 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       let pending = false;
       for (const id of ids) {
         const s = readStatus(api.label, api.statusField, await status(id));
-        if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
+        if (typeof s === "object") return { kind: "error", message: s.error, retryable: false, reconnect: s.reconnect };
         if (s === "pending") pending = true;
       }
       return pending ? waitOrTimeout(st) : await startMain(ids);
@@ -211,7 +214,11 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       return { kind: "done", platformPostId: id, url };
     }
     const s = readStatus(api.label, api.statusField, g);
-    if (typeof s === "object") return { kind: "error", message: s.error, retryable: false };
+    if (typeof s === "object") {
+      // After an unconfirmed publish the post may be live: say so, or a retry posts it twice.
+      const message = pub ? (unconfirmed(id, MAX_PUBLISH_ATTEMPTS, s.error) as { message: string }).message : s.error;
+      return { kind: "error", message, retryable: false, reconnect: s.reconnect };
+    }
     if (s === "pending") return recheck();
 
     publishing = { id, pub: pub + 1 };
@@ -229,13 +236,15 @@ export async function containerStep(api: ContainerApi, plan: ContainerPlan, raw:
       return { kind: "error", ...f };
     }
     const url = await api.permalink(postId).catch(() => null);
-    await api.afterPublish?.(postId).catch(() => {});
-    return { kind: "done", platformPostId: postId, url };
+    const warning = await api.afterPublish?.(postId).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    return { kind: "done", platformPostId: postId, url, ...(warning ? { warning } : {}) };
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     // The publish request may have reached Meta: re-check the same container rather than start over.
     if (publishing) return unconfirmed(publishing.id, publishing.pub, why);
-    if (st.pub) return recheck();
+    // Once the main container exists only that one may be published: this object may have been restarted
+    // while its publish request was out, before that was saved. A new container could be a second post.
+    if (st.phase === "main") return recheck();
     return { kind: "error", message: why, retryable: true };
   }
 }

@@ -167,7 +167,8 @@ api.get("/posts", async (c) => {
     status: c.req.query("status"),
     from: toInt(c.req.query("from")),
     to: toInt(c.req.query("to")),
-    limit: 200,
+    // "Show more posts" asks for more.
+    limit: Math.min(toInt(c.req.query("limit")) || 200, 5000),
   });
   return c.json(await postDTOs(c.env, rows, new URL(c.req.url).origin));
 });
@@ -193,8 +194,8 @@ api.get("/posts/:id", async (c) => {
 api.patch("/posts/:id", async (c) => {
   const id = c.req.param("id");
   if (!(await getPostRow(c.env, id))) return err("Not found.", 404);
-  const body = await c.req.json<Partial<CreatePost>>();
-  return c.json(await updatePost(c.env, id, normalizePatch(body), new URL(c.req.url).origin));
+  const body = await c.req.json<Partial<CreatePost> & { updatedAt?: number }>();
+  return c.json(await updatePost(c.env, id, { ...normalizePatch(body), ...(typeof body.updatedAt === "number" ? { updatedAt: body.updatedAt } : {}) }, new URL(c.req.url).origin));
 });
 
 api.delete("/posts/:id", async (c) => ((await deletePost(c.env, c.req.param("id"))) ? c.body(null, 204) : err("Not found.", 404)));
@@ -248,6 +249,9 @@ api.delete("/keys/:id", async (c) => {
   return c.body(null, 204);
 });
 
+// Without this an unknown path falls through to the dashboard's HTML.
+api.all("*", () => err("Not found.", 404));
+
 api.onError((e) => {
   if (e instanceof InputError) return err(e.message);
   if (e instanceof SyntaxError) return err("Invalid JSON body.");
@@ -264,11 +268,14 @@ function scheduledAtOf(v: unknown): number | null {
 
 const options = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 function normalize(b: CreatePost): CreatePost {
   return {
-    text: String(b.text ?? "").slice(0, 10_000),
-    mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String).slice(0, 20) : [],
-    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String).slice(0, 50) : [],
+    ...(typeof b.id === "string" && UUID.test(b.id) ? { id: b.id } : {}),
+    text: String(b.text ?? ""),
+    mediaIds: Array.isArray(b.mediaIds) ? b.mediaIds.map(String) : [],
+    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
     options: options(b.options),
     scheduledAt: scheduledAtOf(b.scheduledAt),
     draft: !!b.draft,

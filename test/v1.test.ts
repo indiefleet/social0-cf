@@ -4,6 +4,8 @@ import { Hono } from "hono";
 vi.mock("../src/scheduler/delivery", () => ({
   scheduleDelivery: vi.fn(async () => {}),
   cancelDelivery: vi.fn(async () => {}),
+  deliveryStub: () => ({ ensureArmed: async () => false }),
+  SENT_NOTE: " (sent)",
 }));
 
 import { v1 } from "../src/routes/v1";
@@ -263,6 +265,133 @@ describe("/v1 idempotency", () => {
     const good = await call("POST", "/posts/publish", { content: "x", platforms: ["bluesky"] }, { "idempotency-key": "k3" });
     expect(good.status).toBe(202);
     expect(good.headers.get("idempotent-replayed")).toBeNull();
+  });
+});
+
+describe("/v1 idempotency when things differ or go wrong", () => {
+  beforeEach(async () => {
+    await connect("bluesky", "b");
+  });
+  const send = (content: string) => call("POST", "/posts/publish", { content, platforms: ["bluesky"] }, { "idempotency-key": "same" });
+
+  it("refuses a key already used for a different post, instead of reporting that one as sent", async () => {
+    await send("first");
+    const r = await send("second");
+    expect(r.status).toBe(422);
+    expect(r.body.error.code).toBe("idempotency_key_reused");
+    expect((await call("GET", "/posts")).body.pagination.total).toBe(1);
+  });
+
+  it("says when the publish it replays has since failed", async () => {
+    const a = await send("first");
+    await env.DB.batch([
+      env.DB.prepare("UPDATE posts SET status = 'failed' WHERE id = ?").bind(a.body.post_id),
+      env.DB.prepare("UPDATE deliveries SET status = 'failed', error = 'nope' WHERE post_id = ?").bind(a.body.post_id),
+    ]);
+    const b = await send("first");
+    expect(b.status).toBe(202);
+    expect(b.body).toMatchObject({ post_id: a.body.post_id, job_status: "failed" });
+    expect(b.body.message).toMatch(/nothing was sent again/);
+  });
+
+  it("answers with the post it made even when the answer can't be stored", async () => {
+    const batch = env.DB.batch.bind(env.DB);
+    let calls = 0;
+    env.DB.batch = (async (stmts: never) => {
+      if (JSON.stringify(stmts).includes("UPDATE idempotency SET response = ?, created_at") && calls++ === 0) throw new Error("D1_ERROR: outage");
+      return batch(stmts);
+    }) as typeof env.DB.batch;
+    const r = await send("first");
+    expect(r.status).toBe(202);
+    expect(calls).toBe(1);
+    // The retry finds the same post, not a second one.
+    const again = await send("first");
+    expect(again.status).toBe(202);
+    expect(again.body.post_id).toBe(r.body.post_id);
+  });
+
+  it("a post deleted since is made again, not reported as scheduled", async () => {
+    const go = () =>
+      call("POST", "/posts/schedule", { content: "later", platforms: ["bluesky"], scheduledAt: new Date(Date.now() + 3600_000).toISOString().slice(0, 16) + ":00Z" }, { "idempotency-key": "again" });
+    const first = await go();
+    expect((await go()).body.post_id).toBe(first.body.post_id);
+    await call("DELETE", `/posts/${first.body.post_id}`);
+    const second = await go();
+    expect(second.status).toBe(201);
+    expect(second.body.post_id).not.toBe(first.body.post_id);
+    expect((await call("GET", `/posts/${second.body.post_id}`)).status).toBe(200);
+  });
+});
+
+describe("/v1 deletes", () => {
+  it("keeps posts that are live or going out, as the MCP and CLI promise", async () => {
+    await connect("bluesky", "b");
+    const make = async () => (await call("POST", "/posts/publish", { content: "x", platforms: ["bluesky"] })).body.post_id as string;
+    const [published, partial, publishing, failed] = [await make(), await make(), await make(), await make()];
+    for (const [id, status] of [[published, "published"], [partial, "partial"], [failed, "failed"]])
+      await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ?").bind(status, id).run();
+    expect((await call("DELETE", `/posts/${published}`)).status).toBe(400);
+    const r = await call("POST", "/posts/bulk-delete", { ids: [published, partial, publishing, failed, "nope"] });
+    expect(r.body.deleted).toEqual([failed]);
+    expect(r.body.failed.map((f: { id: string }) => f.id)).toEqual([published, partial, publishing, "nope"]);
+    expect(r.body.failed[0].error).toMatch(/draft/i);
+    expect((await call("GET", "/posts")).body.pagination.total).toBe(3);
+  });
+});
+
+describe("/v1 platform_options", () => {
+  beforeEach(async () => {
+    await connect("tiktok", "t");
+    await connect("instagram", "i");
+  });
+  const draft = (platform_options: unknown) => call("POST", "/posts", { content: "x", platforms: ["tiktok", "instagram"], platform_options });
+
+  it("reads the documented snake_case names", async () => {
+    const r = await draft({
+      tiktok: { privacy_level: "public", video_title: "T", allow_comments: false, disable_duet: true },
+      instagram: { cover_image_url: "https://x/c.jpg", trial_reel: true, first_comment: "hi", collaborators: "a, b" },
+    });
+    expect(r.body.metadata).toEqual({
+      tiktok: { privacy: "PUBLIC_TO_EVERYONE", title: "T", disableComment: true, disableDuet: true },
+      instagram: { coverImageUrl: "https://x/c.jpg", isTrialReel: true, firstComment: "hi", collaborators: ["a", "b"] },
+    });
+  });
+
+  it("keeps the names that already worked", async () => {
+    const options = { tiktok: { privacyLevel: "SELF_ONLY", title: "T", disableStitch: true }, instagram: { firstComment: "hi" }, facebook: { link: "https://x" } };
+    expect((await draft(options)).body.metadata).toMatchObject({ tiktok: { title: "T", disableStitch: true }, instagram: { firstComment: "hi" }, facebook: { link: "https://x" } });
+  });
+
+  it("a PATCH keeps the options it doesn't mention", async () => {
+    const d = await draft({ tiktok: { privacy_level: "friends", disable_comment: true }, instagram: { trial_reel: true } });
+    const patch = async (o: unknown) => (await call("PATCH", `/posts/${d.body.id}`, { platform_options: o })).body.metadata;
+    expect(await patch({ tiktok: { video_title: "T" } })).toEqual({
+      tiktok: { privacy: "MUTUAL_FOLLOW_FRIENDS", disableComment: true, title: "T" },
+      instagram: { isTrialReel: true },
+    });
+    await env.DB.prepare("UPDATE posts SET options = ? WHERE id = ?").bind(JSON.stringify({ tiktok: { privacyLevel: "SELF_ONLY" } }), d.body.id).run();
+    expect(await patch({ tiktok: { privacy: "public" } })).toEqual({ tiktok: { privacy: "PUBLIC_TO_EVERYONE" } });
+  });
+
+  it("reads `accounts`, the documented other name of `platforms`", async () => {
+    const accounts = (await call("GET", "/accounts")).body.data as { id: string; platform: string }[];
+    const [a, b] = accounts.map((x) => x.id);
+    const made = await call("POST", "/posts", { content: "x", accounts: [a] });
+    expect(made.body.platforms.map((p: any) => p.connected_account_id)).toEqual([a]);
+    const changed = await call("PATCH", `/posts/${made.body.id}`, { accounts: [b] });
+    expect(changed.body.platforms.map((p: any) => p.connected_account_id)).toEqual([b]);
+    expect((await call("PATCH", `/posts/${made.body.id}`, { content: "y" })).body.platforms).toHaveLength(1);
+  });
+
+  it("takes labels and limits that are off", async () => {
+    expect((await draft({ tiktok: { brand_content: false }, x: { paidPartnership: false, reply_settings: "everyone" } })).status).toBe(201);
+  });
+
+  it("refuses what would silently publish something else", async () => {
+    for (const o of [{ tiktok: { content: "other text" } }, { instagram: { media: ["m"] } }, { tiktok: { draft: true } }, { instagram: { story: true } }, { tiktok: { paid_partnership: true } }, { tiktok: { mark_ai_generated: true } }, { twitter_x: { madeWithAi: true } }, { x: { reply_settings: "following" } }]) {
+      const r = await draft(o);
+      expect(r.status, JSON.stringify(o)).toBe(400);
+    }
   });
 });
 

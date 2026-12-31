@@ -395,7 +395,57 @@ describe("refreshPostStatus", () => {
   });
 });
 
+describe("two changes at once", () => {
+  it("publish now refuses when an edit lands in between, instead of leaving the post stuck", async () => {
+    const p = await createPost(env, { text: "old", mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + 72 * HOUR });
+    const batch = env.DB.batch.bind(env.DB);
+    env.DB.batch = (async (s: never) => {
+      env.DB.batch = batch;
+      await updatePost(env, p.id, { text: "new" });
+      return batch(s);
+    }) as typeof env.DB.batch;
+    await expect(publishExisting(env, p.id)).rejects.toThrow(/changed/);
+    expect((await publishExisting(env, p.id)).status).toBe("publishing");
+  });
+
+  it("an editor opened on an older version doesn't undo what changed since", async () => {
+    const p = await createPost(env, { text: "v1", mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + HOUR });
+    const edited = await updatePost(env, p.id, { text: "v2" });
+    await expect(updatePost(env, p.id, { text: "v1!", updatedAt: p.updatedAt })).rejects.toThrow(/changed/);
+    expect((await updatePost(env, p.id, { text: "v3", updatedAt: edited.updatedAt })).text).toBe("v3");
+  });
+
+  it("finds a long text with quotes, % and _ in it", async () => {
+    const text = `100% "sure"_${"é".repeat(80)}`;
+    await createPost(env, { text, mediaIds: [], accountIds: [await account()], scheduledAt: Date.now() + HOUR });
+    const before = env.DB.log.length;
+    expect((await listPosts(env, { search: text.toUpperCase().replace(/É/g, "é") })).total).toBe(1);
+    expect((await listPosts(env, { search: "100_" })).total).toBe(0);
+    // D1 refuses LIKE patterns over 50 bytes; the SQLite used here does not.
+    expect(env.DB.log.slice(before).join()).not.toMatch(/ LIKE /);
+  });
+});
+
+it("lists the newest draft first, whatever time is planned for an older one", async () => {
+  const acc = await account();
+  await createPost(env, { text: "older", mediaIds: [], accountIds: [acc], scheduledAt: Date.now() + HOUR, draft: true });
+  await createPost(env, { text: "newest", mediaIds: [], accountIds: [acc], scheduledAt: null, draft: true });
+  expect((await listPosts(env, { status: "draft", limit: 1 })).rows[0].text).toBe("newest");
+});
+
 describe("disconnectAccount", () => {
+  it("a failed post can be sent again, and edited, for the accounts that are left", async () => {
+    const [a1, a2] = [await account("x", "u1"), await account("bluesky", "u2")];
+    const post = await createPost(env, { text: "x", mediaIds: [], accountIds: [a1, a2], options: {}, scheduledAt: null });
+    env.DB.sqlite.exec("UPDATE deliveries SET status = 'failed'; UPDATE posts SET status = 'failed'");
+    await disconnectAccount(env, a1);
+    const at = Date.now() + 3600_000;
+    expect((await publishExisting(env, post.id, { at })).status).toBe("scheduled");
+    expect(deliveries(post.id).map((d) => [d.account_id, d.status]).sort()).toEqual([[a1, "failed"], [a2, "pending"]].sort());
+    expect((await updatePost(env, post.id, { text: "y" })).text).toBe("y");
+    await disconnectAccount(env, a2);
+    await expect(publishExisting(env, post.id)).rejects.toThrow(/disconnected/);
+  });
   it("fails the account's open deliveries, cancels their alarms and re-rolls the posts", async () => {
     const a1 = await account("x", "u1");
     const a2 = await account("bluesky", "u2");
@@ -412,6 +462,7 @@ describe("disconnectAccount", () => {
     expect(post(draft.id).status).toBe("draft");
     // A scheduled post with another target drops this one; the rest still publishes.
     expect(deliveries(both.id).map((d) => d.account_id)).toEqual([a2]);
+    env.DB.sqlite.prepare("UPDATE deliveries SET run_at = ?").run(Date.now());
     await obj(both.deliveries.find((d) => d.accountId === a2)!.id).alarm();
     expect(post(both.id).status).toBe("published");
     expect(await disconnectAccount(env, a1)).toBe(false);

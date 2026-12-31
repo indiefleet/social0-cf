@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ExternalLink, Pencil, RotateCw, Trash2 } from "lucide-react";
 import type { PostDTO } from "../../../src/shared/api";
@@ -16,6 +16,8 @@ const TABS = [
   { value: "draft", label: "Drafts" },
 ] as const;
 type Tab = (typeof TABS)[number]["value"];
+
+const PAGE = 200;
 
 const EMPTY: Record<Tab, string> = {
   scheduled: "Nothing scheduled.",
@@ -64,15 +66,24 @@ export default function Posts() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
+  const shown = useRef(tab);
+  shown.current = tab;
+  const [limit, setLimit] = useState(PAGE);
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setPosts(null);
-    try { setPosts(await api<PostDTO[]>("GET", `/api/posts?status=${tab}`)); setErr(null); }
-    catch (e) {
+    try {
+      const list = await api<PostDTO[]>("GET", `/api/posts?status=${tab}&limit=${limit}`);
+      // A late answer for the tab that was open before must not replace this one's posts.
+      if (shown.current !== tab) return;
+      setPosts(list);
+      setErr(null);
+    } catch (e) {
+      if (shown.current !== tab) return;
       // A failed background refresh keeps the list on screen; the next poll tries again.
       if (quiet) console.warn("Refreshing posts failed", e);
       else setErr(e instanceof Error ? e.message : "Could not load posts");
     }
-  }, [tab]);
+  }, [tab, limit]);
 
   useEffect(() => { load(); }, [load]);
   const refresh = useCallback(() => { load(true); }, [load]);
@@ -93,7 +104,7 @@ export default function Posts() {
   return (
     <>
       <PageHeader title="Posts" actions={<Link to="/new" className={button("primary")}>New post</Link>}>
-        <Tabs label="Post status" items={[...TABS]} value={tab} onChange={(v) => setSp(v === "scheduled" ? {} : { status: v })} />
+        <Tabs label="Post status" items={[...TABS]} value={tab} onChange={(v) => { setLimit(PAGE); setSp(v === "scheduled" ? {} : { status: v }); }} />
       </PageHeader>
 
       {err ? <ErrorBox message={err} onRetry={() => load()} /> : posts === null ? <Spinner /> : posts.length === 0 ? (
@@ -132,6 +143,9 @@ export default function Posts() {
           })}
         </ul>
       )}
+      {posts && posts.length >= limit ? (
+        <button type="button" onClick={() => setLimit(limit + PAGE)} className={cx(button("outline"), "mt-4")}>Show more posts</button>
+      ) : null}
     </>
   );
 }

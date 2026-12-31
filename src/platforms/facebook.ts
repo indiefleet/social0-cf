@@ -8,6 +8,36 @@ const SCOPES = "pages_show_list,pages_manage_posts,pages_read_engagement";
 const unconfirmed = (why: string) =>
   `Facebook did not confirm the post (${why}). It may have been published: check your Page before retrying, so it isn't posted twice.`;
 
+/**
+ * Did the request that creates the post fail in a way that doesn't say whether it was created?
+ * Codes 1 and 2 are Meta's "unknown" and "temporary" errors, which also come with a 4xx status.
+ * Rate limits (4, 17, 32, 341, 613) are refusals: nothing was posted and a retry is safe.
+ */
+function outcomeUnknown(status: number, data: any): boolean {
+  const code = Number(data?.error?.code);
+  return status >= 500 || code === 1 || code === 2;
+}
+
+const VIDEO_POLL_MS = 10_000;
+const MAX_VIDEO_POLLS = 90;
+
+/**
+ * Facebook answers a video upload with its id at once and processes it afterwards: until `video_status`
+ * is "ready" it isn't on the Page, and with "error" it never will be.
+ */
+async function videoStep(token: string, st: { id: string; post: string; url: string; n?: number }): Promise<StepResult> {
+  const done = (warning?: string): StepResult => ({ kind: "done", platformPostId: st.post, url: st.url, ...(warning ? { warning } : {}) });
+  const n = (st.n ?? 0) + 1;
+  const r = await graph(`${BASE}/${encodeURIComponent(st.id)}?fields=status`, { token, bearer: true }).catch(() => null);
+  const status = r?.ok ? r.data?.status?.video_status : undefined;
+  if (status === "ready") return done();
+  if (status === "error") return { kind: "error", message: "Facebook could not process the video, so it was not published. Check the file format (MP4 or MOV works best) and try again.", retryable: false };
+  // Never an error: the video was accepted, and trying again could post it twice.
+  const refused = r && !r.ok && r.status < 500 && !mapMetaError(r.status, r.data).retryable;
+  if (refused || n >= MAX_VIDEO_POLLS) return done("Facebook accepted the video but did not confirm that it is live. Check your Page.");
+  return { kind: "wait", afterMs: VIDEO_POLL_MS, state: { phase: "status", ...st, n } };
+}
+
 /** `<pageId>_<postId>` the way Graph addresses a post. */
 export function facebookPostId(pageId: string, data: { post_id?: string; id?: string }): string | null {
   const raw = data.post_id ?? data.id;
@@ -62,6 +92,14 @@ export const facebook: Platform = {
     const video = input.media.find((m) => m.mime.startsWith("video/"));
     if (!message && input.media.length === 0) return { kind: "error", message: "Post content is empty", retryable: false };
 
+    const sent = input.state as { phase?: string; id: string; post: string; url: string; n?: number };
+    if (sent.phase === "status") return videoStep(token, sent);
+
+    let creating = false;
+    const beforeCreate = async () => {
+      await ctx.beforeCreate?.();
+      creating = true;
+    };
     try {
       let res;
       if (images.length > 1) {
@@ -71,40 +109,43 @@ export const facebook: Platform = {
           if (!r.ok || !r.data.id) return failFrom(r.status, r.data, "Facebook rejected a photo. Nothing was posted.");
           attached.push({ media_fbid: r.data.id });
         }
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, attached_media: attached } });
       } else if (images.length === 1) {
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/photos`, { token, bearer: true, body: { url: images[0].url, caption: message } });
       } else if (video) {
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`https://graph-video.facebook.com/${V}/${pageId}/videos`, { token, body: { file_url: video.url, description: message }, form: true });
       } else {
         // The runner passes this platform's own options (platform_options.facebook on /v1).
         const link = typeof input.options.link === "string" && /^https?:\/\//i.test(input.options.link.trim()) ? input.options.link.trim() : undefined;
-        await ctx.beforeCreate?.();
+        await beforeCreate();
         res = await graph(`${BASE}/${pageId}/feed`, { token, bearer: true, body: { message, link } });
       }
       // This request creates the post and has no idempotency key: if Facebook errored on its side,
       // the post may exist, and the runner's automatic retry would publish it a second time.
-      if (res.status >= 500) return { kind: "error", message: unconfirmed(`HTTP ${res.status} ${mapMetaError(res.status, res.data).message}`), retryable: false };
+      creating = false;
+      if (outcomeUnknown(res.status, res.data)) return { kind: "error", message: unconfirmed(`HTTP ${res.status} ${mapMetaError(res.status, res.data).message}`), retryable: false };
       if (!res.ok) return failFrom(res.status, res.data);
       const postId = facebookPostId(pageId, res.data);
       if (!postId) return { kind: "error", message: unconfirmed("no post id in the response"), retryable: false };
 
-      const fallback = video && images.length === 0 ? `https://www.facebook.com/${pageId}/videos/${postId.split("_").pop()}/` : `https://www.facebook.com/${postId}`;
-      // Video ids are not post ids, so the permalink lookup only applies to feed/photo posts.
-      let url: string | null = fallback;
-      if (!(video && images.length === 0)) {
-        const p = await graph(`${BASE}/${encodeURIComponent(postId)}?fields=permalink_url`, { token, bearer: true }).catch(() => null);
-        const link = typeof p?.data?.permalink_url === "string" ? p.data.permalink_url : "";
-        if (/^https:\/\//i.test(link)) url = link;
-        else if (link.startsWith("/")) url = `https://www.facebook.com${link}`;
+      if (video && images.length === 0) {
+        const id = String(res.data.id ?? postId.split("_").pop());
+        return { kind: "wait", afterMs: VIDEO_POLL_MS, state: { phase: "status", id, post: postId, url: `https://www.facebook.com/${pageId}/videos/${id}/` } };
       }
+      let url: string | null = `https://www.facebook.com/${postId}`;
+      const p = await graph(`${BASE}/${encodeURIComponent(postId)}?fields=permalink_url`, { token, bearer: true }).catch(() => null);
+      const link = typeof p?.data?.permalink_url === "string" ? p.data.permalink_url : "";
+      if (/^https:\/\//i.test(link)) url = link;
+      else if (link.startsWith("/")) url = `https://www.facebook.com${link}`;
       return { kind: "done", platformPostId: postId, url };
     } catch (e) {
-      // A request may have reached Facebook: do not auto-retry and risk a duplicate post.
-      return { kind: "error", message: e instanceof Error ? e.message : String(e), retryable: false };
+      const why = e instanceof Error ? e.message : String(e);
+      // The create request may have reached Facebook: do not auto-retry and risk a duplicate post.
+      // Before it, only unpublished photos were sent, so starting over is safe.
+      return creating ? { kind: "error", message: unconfirmed(why), retryable: false } : { kind: "error", message: why, retryable: true };
     }
   },
   limits: { maxChars: 63206, maxImages: 10, allowsVideo: true, textOnly: true },

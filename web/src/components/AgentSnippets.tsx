@@ -8,7 +8,7 @@ export function AgentSnippets({ instanceUrl, apiKey }: { instanceUrl: string; ap
         label="Claude Code (MCP)"
         text={`claude mcp add social0 -e SOCIAL0_API_URL=${instanceUrl} -e SOCIAL0_API_KEY=${key} -- npx -y @social0/mcp`}
       />
-      <CodeBlock label="Social0 CLI" text={`npm i -g social0-cli\nSOCIAL0_API_URL=${instanceUrl} social0 login`} />
+      <CodeBlock label="Social0 CLI" text={`npm i -g social0\nsocial0 config set apiUrl ${instanceUrl}\nsocial0 login`} />
     </div>
   );
 }

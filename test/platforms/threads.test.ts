@@ -137,6 +137,16 @@ describe("containerStep state machine", () => {
     expect((r as any).message).toContain("may have been published");
   });
 
+  it("a token that dies while an unconfirmed post is re-checked still says the post may be live, and asks for a reconnect", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: { message: "Invalid OAuth access token", code: 190 } }, 401)));
+    const main = { main: () => ({ media_type: "TEXT" }) };
+    const r = await containerStep(api(), main, { phase: "main", id: "c1", n: 0, pub: 1 });
+    expect(r).toMatchObject({ kind: "error", retryable: false, reconnect: true });
+    expect((r as { message: string }).message).toContain("may have been published");
+    const before = await containerStep(api(), main, { phase: "main", id: "c1", n: 0 });
+    expect(before).toMatchObject({ kind: "error", retryable: false, reconnect: true });
+    expect((before as { message: string }).message).not.toContain("may have been published");
+  });
   it("a definite refusal from publish is a final error", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) =>
       url.includes("threads_publish") ? json({ error: { message: "Invalid parameter", code: 100 } }, 400) : json({ status: "FINISHED" })));

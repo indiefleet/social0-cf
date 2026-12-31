@@ -55,10 +55,10 @@ const delivery = (status: PostDTO["deliveries"][number]["status"], error: string
   url: status === "published" ? "https://bsky.app/profile/you.bsky.social/post/3k" : null,
 });
 state.posts = [
-  { id: "p1", text: "Shipping the self-hosted Social0 this week. Deploy it to your own Cloudflare account in a few minutes.", media: [], options: {}, status: "scheduled", scheduledAt: Date.now() + day, publishedAt: null, createdAt: Date.now(), deliveries: [delivery("pending")] },
-  { id: "p2", text: "Hello from my own scheduler.", media: [], options: {}, status: "published", scheduledAt: null, publishedAt: Date.now() - day, createdAt: Date.now() - day, deliveries: [delivery("published")], events: [{ type: "created", message: null, createdAt: Date.now() - day - 5000 }, { type: "published", message: "Bluesky", createdAt: Date.now() - day }] },
-  { id: "p3", text: "This one hit a rate limit.", media: [], options: {}, status: "failed", scheduledAt: null, publishedAt: null, createdAt: Date.now() - 2 * day, deliveries: [delivery("failed", "Rate limited, try again in 15 minutes")] },
-  { id: "p4", text: "Draft: thread idea about test-mode developer apps.", media: [], options: {}, status: "draft", scheduledAt: null, publishedAt: null, createdAt: Date.now() - 3 * day, deliveries: [] },
+  { id: "p1", text: "Shipping the self-hosted Social0 this week. Deploy it to your own Cloudflare account in a few minutes.", media: [], options: {}, status: "scheduled", scheduledAt: Date.now() + day, publishedAt: null, createdAt: Date.now(), updatedAt: Date.now(), deliveries: [delivery("pending")] },
+  { id: "p2", text: "Hello from my own scheduler.", media: [], options: {}, status: "published", scheduledAt: null, publishedAt: Date.now() - day, createdAt: Date.now() - day, updatedAt: 1, deliveries: [delivery("published")], events: [{ type: "created", message: null, createdAt: Date.now() - day - 5000 }, { type: "published", message: "Bluesky", createdAt: Date.now() - day }] },
+  { id: "p3", text: "This one hit a rate limit.", media: [], options: {}, status: "failed", scheduledAt: null, publishedAt: null, createdAt: Date.now() - 2 * day, updatedAt: 1, deliveries: [delivery("failed", "Rate limited, try again in 15 minutes")] },
+  { id: "p4", text: "Draft: thread idea about test-mode developer apps.", media: [], options: {}, status: "draft", scheduledAt: null, publishedAt: null, createdAt: Date.now() - 3 * day, updatedAt: 1, deliveries: [] },
 ];
 
 const wait = (ms = 150) => new Promise((r) => setTimeout(r, ms));
@@ -105,7 +105,7 @@ export async function mockApi(method: string, path: string, body: any): Promise<
     const status = c.draft ? "draft" : c.scheduledAt ? "scheduled" : "published";
     const post: PostDTO = {
       id: crypto.randomUUID(), text: c.text, media: [], options: c.options ?? {}, status,
-      scheduledAt: c.scheduledAt, publishedAt: status === "published" ? Date.now() : null, createdAt: Date.now(),
+      scheduledAt: c.scheduledAt, publishedAt: status === "published" ? Date.now() : null, createdAt: Date.now(), updatedAt: Date.now(),
       deliveries: c.accountIds.map((id) => ({ id: crypto.randomUUID(), accountId: id, platform: state.b.accounts.find((a) => a.id === id)!.platform, status: "pending", url: null, error: null, attempts: 0 })),
     };
     state.posts.unshift(post);

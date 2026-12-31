@@ -221,6 +221,7 @@ export async function postDTOs(env: Env, rows: PostRow[], base?: string): Promis
     scheduledAt: r.scheduled_at,
     publishedAt: r.published_at,
     createdAt: r.created_at,
+    updatedAt: r.updated_at,
     deliveries: dels
       .filter((d) => d.post_id === r.id)
       .map((d) => ({
@@ -257,19 +258,40 @@ export async function refreshPostStatus(env: Env, postId: string): Promise<PostS
   }
 }
 
+/** The same for many posts, in a few queries: one by one, some 330 posts used up the Free plan's 1,000 per invocation. */
+export async function refreshPostStatuses(env: Env, postIds: string[]): Promise<void> {
+  let left = [...new Set(postIds)];
+  while (left.length) {
+    const posts = (await selectIn<PostRow>(env, (q) => `SELECT * FROM posts WHERE id IN (${q})`, left)).filter((p) => p.status !== "draft");
+    if (!posts.length) return;
+    const dels = await deliveriesFor(env, posts.map((p) => p.id));
+    const results = await env.DB.batch(posts.map((p) => statusUpdate(env, p, dels.filter((d) => d.post_id === p.id)).stmt));
+    left = posts.filter((_, i) => !results[i].meta.changes).map((p) => p.id);
+  }
+}
+
 /** One attempt; null when the post changed since it was read, so an older view never overwrites a newer one. */
 async function tryRefreshPostStatus(env: Env, postId: string): Promise<PostStatus | null> {
   const post = await getPostRow(env, postId);
   if (!post || post.status === "draft") return post?.status ?? "failed";
-  const dels = await deliveriesFor(env, [postId]);
+  const { status, stmt } = statusUpdate(env, post, await deliveriesFor(env, [postId]));
+  return (await stmt.run()).meta.changes ? status : null;
+}
+
+/** The status `dels` give this post, and the update that saves it unless the post changed meanwhile. */
+function statusUpdate(env: Env, post: PostRow, dels: DeliveryRow[]): { status: PostStatus; stmt: D1PreparedStatement } {
   let status = rollupStatus(dels.map((d) => d.status));
   // Not due yet and nothing in flight: still scheduled, not publishing. Finished deliveries don't
   // count, so a partly published post waiting for its rescheduled retry reads as scheduled.
   if (status === "publishing" && post.scheduled_at && post.scheduled_at > now() && !dels.some((d) => d.status === "running"))
     status = "scheduled";
   const publishedAt = status === "published" || status === "partial" ? Math.max(...dels.map((d) => d.published_at ?? 0)) || now() : null;
-  const r = await env.DB.prepare("UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ? AND updated_at = ?")
-    .bind(status, publishedAt, Math.max(now(), post.updated_at + 1), postId, post.updated_at)
-    .run();
-  return r.meta.changes ? status : null;
+  const stmt = env.DB.prepare("UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ? AND updated_at = ?").bind(
+    status,
+    publishedAt,
+    Math.max(now(), post.updated_at + 1),
+    post.id,
+    post.updated_at,
+  );
+  return { status, stmt };
 }

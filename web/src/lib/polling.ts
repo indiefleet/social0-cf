@@ -27,5 +27,6 @@ export function usePostRefresh(posts: PostDTO[] | null, refresh: () => void) {
     // A little after the due time, so the alarm has had a chance to run; past-due posts re-check every 5 s.
     const id = setTimeout(refresh, Math.min(Math.max(nextDue - Date.now(), 0) + LIVE_MS, MAX_DELAY));
     return () => clearTimeout(id);
-  }, [live, nextDue, refresh]);
+    // `posts` is new after every refresh, so a post that is late starts the next check.
+  }, [live, nextDue, refresh, posts]);
 }

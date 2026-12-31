@@ -54,10 +54,28 @@ describe("facebook publish", () => {
     const f = vi.fn(async () => new Response(JSON.stringify({ id: "99" })));
     vi.stubGlobal("fetch", f);
     const r = await facebook.publish(ctx, { text: "v", media: [media("video/mp4")], options: {}, state: {} });
-    expect(r).toMatchObject({ kind: "done", platformPostId: "P1_99", url: "https://www.facebook.com/P1/videos/99/" });
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "status", id: "99" } });
     const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toContain("graph-video.facebook.com");
     expect(String(init.body)).toContain("file_url=");
+  });
+  it("follows a video until Facebook has processed it: an unusable one is not published", async () => {
+    const state = { phase: "status", id: "99", post: "P1_99", url: "https://www.facebook.com/P1/videos/99/" };
+    const step = async (body: object, status = 200, n = 0) => {
+      const f = vi.fn(async (_url: string) => new Response(JSON.stringify(body), { status }));
+      vi.stubGlobal("fetch", f);
+      const r = await facebook.publish(ctx, { text: "v", media: [media("video/mp4")], options: {}, state: { ...state, n } });
+      expect(f).toHaveBeenCalledTimes(1);
+      expect(f.mock.calls[0][0]).toContain("/99?fields=status");
+      return r;
+    };
+    expect(await step({ status: { video_status: "processing" } })).toMatchObject({ kind: "wait", state: { ...state, n: 1 } });
+    expect(await step({ status: { video_status: "ready" } })).toEqual({ kind: "done", platformPostId: "P1_99", url: state.url });
+    expect(await step({ status: { video_status: "error" } })).toMatchObject({ kind: "error", retryable: false });
+    // Whatever can't be read is never "failed": a retry could post it twice.
+    expect(await step({ error: { message: "x", code: 2 } }, 500)).toMatchObject({ kind: "wait" });
+    expect(await step({ error: { message: "x", code: 100 } }, 400)).toMatchObject({ kind: "done", warning: expect.any(String) });
+    expect(await step({ status: { video_status: "processing" } }, 200, 89)).toMatchObject({ kind: "done", warning: expect.any(String) });
   });
   it("does not auto-retry a post whose create request failed on Facebook's side", async () => {
     for (const media_ of [[], [media("image/png")], [media("video/mp4")]]) {
@@ -71,6 +89,29 @@ describe("facebook publish", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "down", code: 2 } }), { status: 503 })));
     const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
     expect(r).toMatchObject({ kind: "error", retryable: true });
+  });
+  it("a connection lost while creating the post says it may be live", async () => {
+    for (const media_ of [[], [media("image/png")], [media("video/mp4")]]) {
+      vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Network connection lost."))));
+      const r = await facebook.publish(ctx, { text: "x", media: media_, options: {}, state: {} });
+      expect(r).toMatchObject({ kind: "error", retryable: false });
+      expect((r as any).message).toContain("may have been published");
+    }
+  });
+  it("a connection lost while uploading an unpublished photo is retried", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Network connection lost."))));
+    const r = await facebook.publish(ctx, { text: "x", media: [media("image/png", 1), media("image/png", 2)], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: true });
+  });
+  it("Facebook's \"unknown error\" for the create request is never retried, whatever its HTTP status", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "Please retry", code: 2, is_transient: true } }), { status: 400 })));
+    const r = await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} });
+    expect(r).toMatchObject({ kind: "error", retryable: false });
+    expect((r as any).message).toContain("may have been published");
+  });
+  it("a rate limit on the create request is still retried: nothing was posted", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "limit", code: 32 } }), { status: 400 })));
+    expect(await facebook.publish(ctx, { text: "x", media: [], options: {}, state: {} })).toMatchObject({ kind: "error", retryable: true });
   });
   it("maps permission errors to reconnect", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "must be granted pages_manage_posts", code: 200 } }), { status: 403 })));

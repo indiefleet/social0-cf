@@ -5,3 +5,4 @@ export function planSecrets(a: {
   typedPassword: string;
 }): { ok: false } | { ok: true; password: "typed" | "generate" | "keep"; encryptionKey: "generate" | "keep" };
 export function r2Disabled(output: string): boolean;
+export function deployQuestion(output: string): string | null;

@@ -22,13 +22,13 @@ Not included (hosted Social0 only): teams and workspaces, analytics, inbox, auto
 
 ### Option 1: the button
 
-1. Click **Deploy to Cloudflare** above. Cloudflare forks this repo into your GitHub account and creates the Worker, the D1 database and the R2 bucket.
+1. Click **Deploy to Cloudflare** above. Cloudflare copies this repo into your GitHub account and creates the Worker, the D1 database and the R2 bucket.
 2. When it asks for secrets, set:
    - `ADMIN_PASSWORD`: the password you'll sign in with (12+ characters).
    - `ENCRYPTION_KEY`: any long random string. Run `openssl rand -base64 32` to make one. **Don't lose it.** Your connected accounts can't be decrypted without it.
 3. Open your `*.workers.dev` URL and sign in.
 
-If you skipped the secrets, add them in the Cloudflare dashboard under **Workers & Pages > social0 > Settings > Variables and Secrets**, then reload.
+If you skipped the secrets, add them in the Cloudflare dashboard under **Workers & Pages > social0 > Settings > Variables and Secrets** with the type **Secret**, then reload.
 
 ### Option 2: from a terminal
 
@@ -44,13 +44,24 @@ npm run setup
 
 ### Updating
 
-With the button, your fork redeploys on every push. Pull upstream changes into your fork from GitHub's **Sync fork**. From a terminal:
+With the button, your copy of the repo redeploys on every push. It is a copy, not a GitHub fork, so there is no **Sync fork** button. Clone it and merge the new version:
 
 ```bash
-git pull && npm install && npm run deploy
+git clone https://github.com/<you>/<your-copy> && cd <your-copy>
+git remote add upstream https://github.com/indiefleet/social0-cf
+git fetch upstream
+git merge upstream/main --allow-unrelated-histories -X theirs --no-commit
+git diff --cached wrangler.jsonc   # your own name, database_name, database_id and bucket_name must stay: put them back if they changed
+git commit -am "Update Social0" && git push
 ```
 
-The database schema upgrades itself on the first request after a deploy.
+If you deployed from a terminal:
+
+```bash
+git pull --autostash && npm install && npm run deploy
+```
+
+The database schema upgrades itself on the first request after a deploy. Before you go back to an older version, wait until no post shows "Publishing": the older code would upload a Facebook video that is still being processed again.
 
 ## Connect your platforms
 
@@ -74,7 +85,7 @@ Create an API key under **Settings > API keys**, then:
 export SOCIAL0_API_URL=https://social0.<you>.workers.dev
 export SOCIAL0_API_KEY=sk_live_...
 npx social0 accounts
-npx social0 posts schedule --content "Hello from my own Cloudflare" --platforms bluesky --at 2026-12-15T09:00:00Z
+npx social0 schedule --content "Hello from my own Cloudflare" --platform bluesky --time "tomorrow 9am"
 ```
 
 For Claude Desktop, Cursor and other MCP clients, use [`@social0/mcp`](https://www.npmjs.com/package/@social0/mcp) with the same two variables:

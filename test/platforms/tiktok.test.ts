@@ -107,6 +107,26 @@ describe("tiktok publish", () => {
     expect(JSON.parse((f.mock.calls[1][1] as RequestInit).body as string).post_info.privacy_level).toBe("PUBLIC_TO_EVERYONE");
   });
 
+  it("keeps the post's text when a title is set: a video has no description field", async () => {
+    const f = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.includes("creator_info")) return json({ data: { privacy_level_options: ["SELF_ONLY"] }, error: { code: "ok" } });
+      return json({ data: { publish_id: "p1", upload_url: "https://up/1" }, error: { code: "ok" } });
+    });
+    vi.stubGlobal("fetch", f);
+    const caption = async (text: string, title: string) => {
+      f.mockClear();
+      await tiktok.publish(ctx, { text, media: [video(MB)], options: { title }, state: {} });
+      const { post_info } = JSON.parse((f.mock.calls[1][1] as RequestInit).body as string);
+      expect(post_info.description).toBeUndefined();
+      return post_info.title;
+    };
+    expect(await caption("The caption #tag", "My title")).toBe("My title\n\nThe caption #tag");
+    expect(await caption("My title and more", "My title")).toBe("My title and more");
+    expect(await caption("", "My title")).toBe("My title");
+    const long = `${"a".repeat(2189)}LINK-AT-END`;
+    expect(await caption(long, "My title")).toBe(long);
+  });
+
   it("reads privacy from either key and defaults to SELF_ONLY", () => {
     expect(tiktokPrivacy({})).toBe("SELF_ONLY");
     expect(tiktokPrivacy({ privacy: "FOLLOWER_OF_CREATOR" })).toBe("FOLLOWER_OF_CREATOR");
@@ -148,6 +168,18 @@ describe("tiktok publish", () => {
     const state = { phase: "upload", publishId: "p1", uploadUrl: "u", size: MB, mime: "video/mp4", chunkSize: MB, total: 1, next: 0, fails: 0 };
     const r = await tiktok.publish(ctx, { text: "", media: [video(MB)], options: {}, state });
     expect(r).toMatchObject({ kind: "wait", state: { next: 0, fails: 1 } });
+  });
+
+  it("marks the last chunk, which publishes the video, and never starts over once it may have arrived", async () => {
+    const log: string[] = [];
+    vi.stubGlobal("fetch", async () => (log.push("put"), json({}, 500)));
+    const state = { phase: "upload", publishId: "p1", uploadUrl: "u", size: 20 * MB, mime: "video/mp4", chunkSize: 10 * MB, total: 2, next: 1, fails: 0 };
+    const marked = { ...ctx, beforeCreate: async () => void log.push("mark") };
+    const lost = await tiktok.publish(marked, { text: "", media: [video(20 * MB)], options: {}, state });
+    expect(log).toEqual(["mark", "put"]);
+    const gone = { ...video(20 * MB), open: async () => { throw new Error("R2 is down"); } };
+    const r = await tiktok.publish(marked, { text: "", media: [gone], options: {}, state: (lost as any).state });
+    expect(r).toMatchObject({ kind: "wait", state: { phase: "status", publishId: "p1" } });
   });
 
   it("polls status: processing -> wait, complete -> done, failed -> error", async () => {

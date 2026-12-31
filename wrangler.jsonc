@@ -5,6 +5,9 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  // Without this a deploy deletes variables set in the Cloudflare dashboard. Someone who added
+  // ENCRYPTION_KEY there as "Text" lost it, and with it every connected account.
+  "keep_vars": true,
   "build": { "command": "npm run build" },
   "assets": {
     "directory": "./dist",
